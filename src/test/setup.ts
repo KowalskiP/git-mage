@@ -17,6 +17,9 @@ export function fireTauriEvent(name: string, payload: unknown) {
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async () => undefined),
+  Channel: class {
+    constructor(public onmessage: (message: unknown) => void) {}
+  },
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
@@ -31,8 +34,18 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(async () => null) }));
-vi.mock("@tauri-apps/plugin-updater", () => ({ check: vi.fn(async () => null) }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn(async () => null), save: vi.fn(async () => null),
+  ask: vi.fn(async () => false), message: vi.fn(async () => "Cancel"),
+}));
+vi.mock("@tauri-apps/plugin-updater", () => ({
+  Update: vi.fn(function (this: object, metadata: { version: string }) {
+    Object.assign(this, metadata, {
+      downloadAndInstall: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    });
+  }),
+}));
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: vi.fn(async () => undefined) }));
 
 // xterm touches browser APIs jsdom lacks; stub it (no test drives a terminal).

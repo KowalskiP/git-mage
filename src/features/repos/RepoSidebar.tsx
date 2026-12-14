@@ -18,7 +18,7 @@ function shortPath(path: string): string {
  * can be hidden once a repo is open (toggled from the explorer header).
  */
 export function RepoSidebar() {
-  const { repos, selected, openRepo, select, remove, toggleFavorite, loading } = useRepos();
+  const { repos, selected, openRepo, remove, toggleFavorite, loading } = useRepos();
   const toggleReposDrawer = useRepos((s) => s.toggleReposDrawer);
   const t = useT();
   const [query, setQuery] = useState("");
@@ -47,7 +47,7 @@ export function RepoSidebar() {
     <li
       key={repo.id}
       className={"repo-item" + (selected?.id === repo.id ? " repo-item--active" : "")}
-      onClick={() => select(repo)}
+      onClick={() => void openRepo(repo.path)}
     >
       <button
         className="star"

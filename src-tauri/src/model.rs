@@ -37,6 +37,8 @@ pub struct GeneratedKey {
 #[serde(rename_all = "camelCase")]
 pub struct FileLog {
     pub sha: String,
+    pub file: String,
+    pub deleted: bool,
     pub summary: String,
     pub author: String,
     /// Author time, unix epoch seconds.
@@ -70,6 +72,8 @@ pub struct RepoMeta {
 #[derive(Serialize, Clone, Debug)]
 pub struct FileEntry {
     pub path: String,
+    #[serde(rename = "oldPath", skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
     /// Short git status code: "M", "A", "D", "R", "??", …
     pub status: String,
     pub staged: bool,
@@ -90,8 +94,10 @@ pub struct RepoStatus {
     pub merge_in_progress: bool,
     /// True when a rebase is in progress (rebase-merge/rebase-apply present).
     pub rebase_in_progress: bool,
+    pub rebase_abort_only: bool,
     /// In-progress sequencer op: "cherry-pick" | "revert" | "" (none).
     pub sequencer: String,
+    pub sequencer_stageable_submodules: Vec<String>,
 }
 
 /// One line segment in the commit graph, drawn from this row toward the next.
@@ -162,6 +168,7 @@ pub struct BranchList {
 pub struct Remote {
     pub name: String,
     pub url: String,
+    pub push_urls: Vec<String>,
 }
 
 /// A git submodule and its working state (SPEC §6.8).
@@ -260,6 +267,7 @@ pub struct Hunk {
     pub lines: Vec<String>,
     /// Full applyable patch (file header + this hunk) for `git apply --cached`.
     pub patch: String,
+    pub lfs_pointer: bool,
 }
 
 /// Old and new contents of a file, for a side-by-side diff view.
@@ -297,6 +305,7 @@ pub struct ForgeInfo {
     /// "github" | "gitlab" | "bitbucket" | "" (unknown/no remote).
     pub provider: String,
     pub host: String,
+    pub remote_name: String,
     pub owner: String,
     pub repo: String,
     /// Whether a token for this provider is stored in the keychain.
@@ -335,6 +344,10 @@ pub struct ForgePull {
     pub draft: bool,
     pub url: String,
     pub source: String,
+    pub head_sha: Option<String>,
+    pub base_sha: Option<String>,
+    pub head_repository: Option<String>,
+    pub base_repository: Option<String>,
     pub target: String,
     pub updated: String,
 }
@@ -345,6 +358,7 @@ pub struct ForgePull {
 pub struct ForgeIssue {
     pub number: i64,
     pub title: String,
+    pub description: String,
     pub author: String,
     pub state: String,
     pub url: String,
@@ -358,6 +372,7 @@ pub struct ForgeIssue {
 pub struct GitflowConfig {
     /// Whether a develop branch exists (treated as "gitflow initialised").
     pub initialized: bool,
+    pub update_submodules: bool,
     /// Production branch (gitflow.branch.master or detected main/master).
     pub main: String,
     /// Integration branch (gitflow.branch.develop, default "develop").

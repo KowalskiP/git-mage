@@ -1,8 +1,7 @@
 //! Commit detail + file diffs for the detail sidebar (SPEC §6.9).
 //! M1: sourced from system `git`. Diffs are returned as unified-diff text.
 
-use std::process::Command;
-use crate::git::cmd::HideConsole;
+use crate::git::cmd::repo_git_command;
 
 use crate::error::{AppError, AppResult};
 use crate::model::{CommitDetail, DiffSides, FileEntry};
@@ -10,8 +9,7 @@ use crate::model::{CommitDetail, DiffSides, FileEntry};
 const US: char = '\u{1f}';
 
 fn run(path: &str, args: &[&str]) -> AppResult<std::process::Output> {
-    Command::new("git").hide_console()
-        .current_dir(path)
+    repo_git_command(path)
         .args(args)
         .output()
         .map_err(|e| AppError::Git(format!("git: {e}")))
@@ -75,6 +73,8 @@ fn commit_files(path: &str, sha: &str, is_merge: bool) -> AppResult<Vec<FileEntr
                 "core.quotePath=false",
                 "diff",
                 "--name-status",
+                "--find-renames",
+                "-l5000",
                 "-r",
                 "-z",
                 &parent,
@@ -90,6 +90,8 @@ fn commit_files(path: &str, sha: &str, is_merge: bool) -> AppResult<Vec<FileEntr
                 "diff-tree",
                 "--no-commit-id",
                 "--name-status",
+                "--find-renames",
+                "-l5000",
                 "-r",
                 "-z",
                 "--root",
@@ -109,6 +111,7 @@ fn commit_files(path: &str, sha: &str, is_merge: bool) -> AppResult<Vec<FileEntr
             if let Some(newp) = parts.get(i + 2) {
                 files.push(FileEntry {
                     path: newp.to_string(),
+                    old_path: parts.get(i + 1).map(|p| p.to_string()),
                     status: code.to_string(),
                     staged: false,
                 });
@@ -118,6 +121,7 @@ fn commit_files(path: &str, sha: &str, is_merge: bool) -> AppResult<Vec<FileEntr
             if let Some(p) = parts.get(i + 1) {
                 files.push(FileEntry {
                     path: p.to_string(),
+                    old_path: None,
                     status: code.to_string(),
                     staged: false,
                 });
@@ -126,6 +130,86 @@ fn commit_files(path: &str, sha: &str, is_merge: bool) -> AppResult<Vec<FileEntr
         }
     }
     Ok(files)
+}
+
+/// A patch for a selection ordered newest to oldest.
+pub fn range_patch(path: &str, commits: &[String], working_tree: bool) -> AppResult<Vec<u8>> {
+    fn output(path: &str, args: &[&str]) -> AppResult<Vec<u8>> {
+        let out = run(path, args)?;
+        if !out.status.success() {
+            return Err(AppError::Git(String::from_utf8_lossy(&out.stderr).trim().into()));
+        }
+        Ok(out.stdout)
+    }
+
+    if (!working_tree && commits.is_empty()) || commits.iter().any(|sha| {
+        !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) {
+        return Err(AppError::Git("Expected commit IDs for the range".into()));
+    }
+    let base = if let (Some(newest), Some(oldest)) = (commits.first(), commits.last()) {
+        if working_tree && String::from_utf8_lossy(&output(path, &["rev-parse", "HEAD"])?).trim() != newest {
+            return Err(AppError::Git("The selection must start at HEAD to include the working tree".into()));
+        }
+        let limit = format!("--max-count={}", commits.len());
+        let chain = output(path, &["rev-list", "--first-parent", &limit, newest])?;
+        let consecutive = String::from_utf8_lossy(&chain).lines().eq(commits.iter().map(String::as_str));
+        if consecutive {
+            let parents = output(path, &["rev-list", "--parents", "-1", oldest])?;
+            Some(match String::from_utf8_lossy(&parents).split_whitespace().nth(1) {
+                Some(parent) => parent.to_owned(),
+                None => String::from_utf8_lossy(&output(path, &["mktree"])?).trim().to_owned(),
+            })
+        } else if commits.len() == 2 && !working_tree {
+            // With two separate commits, compare their snapshots directly.
+            Some(oldest.to_owned())
+        } else {
+            return Err(AppError::Git("Select two commits or a consecutive first-parent range".into()));
+        }
+    } else {
+        None
+    };
+    let options = ["--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"];
+    if working_tree {
+        // Start from the staging area so a staged deletion followed by an
+        // ignored replacement is still a deletion in the combined patch.
+        let temp = tempfile::tempdir()?;
+        let index = temp.path().join("index");
+        let index_path = output(path, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+        let index_path = std::str::from_utf8(&index_path)
+            .map_err(|error| AppError::Git(format!("Could not read the Git index path: {error}")))?
+            .trim_end_matches(['\r', '\n']);
+        match std::fs::copy(index_path, &index) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let staged = |args: &[&str]| -> AppResult<Vec<u8>> {
+            let out = repo_git_command(path)
+                .env("GIT_INDEX_FILE", &index)
+                .args(["-c", "core.splitIndex=false"])
+                .args(args).output()?;
+            if !out.status.success() {
+                return Err(AppError::Git(String::from_utf8_lossy(&out.stderr).trim().into()));
+            }
+            Ok(out.stdout)
+        };
+        if !staged(&["ls-files", "--unmerged", "-z"])?.is_empty() {
+            return Err(AppError::Git("Resolve merge conflicts before exporting a patch with working changes".into()));
+        }
+        staged(&["add", "--all", "--", ":/"])?;
+        let mut args = vec!["diff", "--cached"];
+        args.extend(options);
+        args.extend(base.as_deref());
+        args.push("--");
+        return staged(&args);
+    }
+    let mut args = vec!["diff"];
+    args.extend(options);
+    args.extend(base.as_deref());
+    args.extend(commits.first().map(String::as_str));
+    args.push("--");
+    output(path, &args)
 }
 
 /// Unified diff for one file as introduced by `sha`.
@@ -167,13 +251,14 @@ pub fn wip_diff(path: &str, file: &str) -> AppResult<String> {
 
 /// Old + new contents of a file for a side-by-side diff. For the WIP node the
 /// "old" side is HEAD and the "new" side is the working-tree file.
-pub fn diff_sides(path: &str, sha: &str, file: &str) -> AppResult<DiffSides> {
+pub fn diff_sides(path: &str, sha: &str, file: &str, old_path: Option<&str>) -> AppResult<DiffSides> {
+    let old = old_path.unwrap_or(file);
     let (old, old_bin, new, new_bin) = if sha == super::graph::WIP_SHA {
-        let (o, ob) = show_side(path, &format!("HEAD:{file}"));
+        let (o, ob) = show_side(path, &format!("HEAD:{old}"));
         let (n, nb) = read_working(path, file);
         (o, ob, n, nb)
     } else {
-        let (o, ob) = show_side(path, &format!("{sha}^:{file}"));
+        let (o, ob) = show_side(path, &format!("{sha}^:{old}"));
         let (n, nb) = show_side(path, &format!("{sha}:{file}"));
         (o, ob, n, nb)
     };
@@ -187,8 +272,7 @@ pub fn diff_sides(path: &str, sha: &str, file: &str) -> AppResult<DiffSides> {
 
 /// Contents of `<rev>` (e.g. "HEAD:path" or "sha^:path"); empty if it doesn't exist.
 fn show_side(path: &str, rev: &str) -> (String, bool) {
-    match Command::new("git").hide_console()
-        .current_dir(path)
+    match repo_git_command(path)
         .args(["-c", "core.quotePath=false", "show", rev])
         .output()
     {
@@ -211,5 +295,78 @@ fn bytes_to_text(bytes: &[u8]) -> (String, bool) {
         (String::new(), true)
     } else {
         (String::from_utf8_lossy(bytes).into_owned(), false)
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    #[test]
+    fn range_patch_shows_net_changes_and_keeps_real_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = temp.path();
+        let path = fixture.to_str().unwrap();
+        let git = |args: &[&str]| {
+            let out = run(path, args).unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(fixture.join("base"), "base\n").unwrap();
+        let unborn = range_patch(path, &[], true).unwrap();
+        assert!(String::from_utf8_lossy(&unborn).contains("+base"));
+        assert_eq!(git(&["status", "--porcelain"]), "?? base");
+        git(&["add", "base"]);
+        git(&["commit", "-m", "root"]);
+        let root = git(&["rev-parse", "HEAD"]);
+        assert!(String::from_utf8_lossy(&range_patch(path, &[root], false).unwrap()).contains("+base"));
+
+        std::fs::write(fixture.join("temporary"), "temporary\n").unwrap();
+        git(&["add", "temporary"]);
+        git(&["commit", "-m", "addition"]);
+        let older = git(&["rev-parse", "HEAD"]);
+        std::fs::write(fixture.join("scratch"), "working only\n").unwrap();
+        let working = range_patch(path, &[], true).unwrap();
+        let patch = String::from_utf8_lossy(&working);
+        assert!(patch.contains("+working only") && !patch.contains("temporary"));
+        std::fs::remove_file(fixture.join("scratch")).unwrap();
+        git(&["rm", "temporary"]);
+        git(&["commit", "-m", "removal"]);
+        let newer = git(&["rev-parse", "HEAD"]);
+        let comparison = range_patch(path, &[newer.clone(), older.clone()], false).unwrap();
+        assert!(comparison.is_empty());
+        let third = git(&["rev-parse", "HEAD~2"]);
+        let reverse = range_patch(path, &[third, older.clone()], false).unwrap();
+        assert!(String::from_utf8_lossy(&reverse).contains("-temporary"));
+        let range = [newer, older];
+        assert!(range_patch(path, &range, false).unwrap().is_empty());
+
+        std::fs::write(fixture.join("base"), "staged\n").unwrap();
+        git(&["add", "base"]);
+        let staged = git(&["diff", "--cached"]);
+        std::fs::write(fixture.join("base"), "working\n").unwrap();
+        std::fs::write(fixture.join("untracked"), "new\n").unwrap();
+        let bytes = range_patch(path, &range, true).unwrap();
+        let patch = String::from_utf8_lossy(&bytes);
+        assert!(patch.contains("+working") && patch.contains("+new"));
+        assert!(!patch.contains("temporary"));
+        assert_eq!(git(&["diff", "--cached"]), staged);
+        git(&["update-index", "--split-index"]);
+        git(&["rm", "--cached", "-f", "--", "base"]);
+        std::fs::write(fixture.join(".git/info/exclude"), "/base\n").unwrap();
+        std::fs::write(fixture.join("base"), "private ignored replacement\n").unwrap();
+        let staged = git(&["diff", "--cached"]);
+        assert!(!git(&["rev-parse", "--shared-index-path"]).is_empty());
+        let index = fixture.join(".git/index");
+        let before = std::fs::read(&index).unwrap();
+        let bytes = range_patch(path, &range, true).unwrap();
+        assert_eq!(std::fs::read(index).unwrap(), before);
+        let patch = String::from_utf8_lossy(&bytes);
+        assert!(patch.contains("deleted file mode") && patch.contains("-base"));
+        assert!(!patch.contains("private ignored replacement"));
+        assert_eq!(git(&["diff", "--cached"]), staged);
     }
 }

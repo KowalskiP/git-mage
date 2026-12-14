@@ -1,4 +1,8 @@
-import { useEffect, useState } from "react";
+import { AiSettings } from "./AiSettings";
+import { GitKrakenSettings } from "./GitKrakenSettings";
+import { getSetting, setSetting } from "../../ipc/commands";
+import { useEffect, useRef, useState } from "react";
+import { AgentStatusTools } from "../agents/AgentStatusTools";
 import { useRepos } from "../../store/repos";
 import { useT } from "../../i18n/useT";
 import { LANGS, type Lang } from "../../i18n/dict";
@@ -20,6 +24,27 @@ export function SettingsPanel() {
   const t = useT();
   const open = useRepos((s) => s.settingsOpen);
   const setSettings = useRepos((s) => s.setSettings);
+  const section = useRepos((s) => s.settingsSection);
+  const availableAgents = useRepos((s) => s.agents).filter((agent) => agent.available);
+  const defaultAgent = useRepos((s) => s.defaultAgent);
+  const setDefaultAgent = useRepos((s) => s.setDefaultAgent);
+  const [savingAgent, setSavingAgent] = useState(false);
+
+  async function saveAgent(id: string) {
+    setSavingAgent(true);
+    try {
+      await setDefaultAgent(id);
+    } finally {
+      setSavingAgent(false);
+    }
+  }
+  const externalTools = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (open && section === "externalTools") {
+      externalTools.current?.scrollIntoView?.({ block: "start" });
+      externalTools.current?.focus({ preventScroll: true });
+    }
+  }, [open, section]);
   const lang = useRepos((s) => s.lang);
   const setLang = useRepos((s) => s.setLang);
   const signing = useRepos((s) => s.signing);
@@ -29,6 +54,7 @@ export function SettingsPanel() {
   const appearance = useRepos((s) => s.appearance);
   const setThemeMode = useRepos((s) => s.setThemeMode);
   const setUiScale = useRepos((s) => s.setUiScale);
+  const setWorktreeTabs = useRepos((s) => s.setWorktreeTabs);
   const setIconTheme = useRepos((s) => s.setIconTheme);
   const setThemeVar = useRepos((s) => s.setThemeVar);
   const resetTheme = useRepos((s) => s.resetTheme);
@@ -40,6 +66,45 @@ export function SettingsPanel() {
     { code: "dark", key: "theme.dark" },
     { code: "light", key: "theme.light" },
   ];
+
+  const [gitPath, setGitPath] = useState("");
+  const [savedGitPath, setSavedGitPath] = useState("");
+  const [gitError, setGitError] = useState("");
+  const [savingGit, setSavingGit] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setGitError("");
+    void getSetting("git.executable").then(
+      (value) => {
+        if (cancelled) return;
+        setGitPath(value ?? "");
+        setSavedGitPath(value ?? "");
+      },
+      (error: unknown) => { if (!cancelled) setGitError(String(error)); },
+    );
+    return () => { cancelled = true; };
+  }, [open]);
+
+  async function saveGitExecutable() {
+    const value = gitPath.trim();
+    setSavingGit(true);
+    setGitError("");
+    try {
+      await setSetting("git.executable", value);
+      setGitPath(value);
+      setSavedGitPath(value);
+      const state = useRepos.getState();
+      if (state.selected) {
+        await Promise.all([state.refreshStatus(), state.loadBranches(), state.loadGraph()]);
+      }
+    } catch (error) {
+      setGitError(String(error));
+    } finally {
+      setSavingGit(false);
+    }
+  }
 
   const [signEnabled, setSignEnabled] = useState(false);
   const [signFormat, setSignFormat] = useState("openpgp");
@@ -72,8 +137,43 @@ export function SettingsPanel() {
           </button>
         </div>
         <div className="settings__body">
+          <section className="settings__group" ref={externalTools} tabIndex={-1}
+            aria-label={t("settings.externalTools")}>
+            <h4>{t("settings.externalTools")}</h4>
+            <label className="settings__row">
+              <span>{t("agents.codingAgent")}</span>
+              <select className="rebase-action" value={defaultAgent} disabled={savingAgent}
+                onChange={(event) => void saveAgent(event.target.value)}>
+                <option value="">{t("agents.automatic")}</option>
+                <option value="shell">{t("agents.shellOnly")}</option>
+                {defaultAgent && defaultAgent !== "shell" && !availableAgents.some(({ id }) => id === defaultAgent) && (
+                  <option value={defaultAgent} disabled>{t("agents.unavailable", { agent: defaultAgent })}</option>
+                )}
+                {availableAgents.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+              </select>
+            </label>
+            <AgentStatusTools />
+          </section>
+          <section className="settings__group">
+            <h4>{t("settings.gitExecutable")}</h4>
+            <div className="settings__row">
+              <input className="modal-input" value={gitPath}
+                aria-label={t("settings.gitExecutable")}
+                placeholder={t("settings.defaultGit")} {...inputProps}
+                disabled={savingGit}
+                onChange={(event) => setGitPath(event.target.value)} />
+              <button className="btn" disabled={!!busy || savingGit || gitPath.trim() === savedGitPath}
+                onClick={() => void saveGitExecutable()}>{t("settings.saveGit")}</button>
+            </div>
+            {gitError && <p role="alert">{gitError}</p>}
+          </section>
           <section className="settings__group">
             <h4>{t("settings.appearance")}</h4>
+            <label className="settings__row">
+              <input type="checkbox" checked={appearance.worktreeTabs}
+                onChange={(event) => setWorktreeTabs(event.target.checked)} />
+              {t("worktrees.tabs")}
+            </label>
             <div className="settings__row">
               <span className="sign-label">{t("settings.theme")}</span>
               <div className="seg">
@@ -203,6 +303,8 @@ export function SettingsPanel() {
             </button>
           </section>
 
+          <AiSettings />
+          <GitKrakenSettings />
           <section className="settings__group">
             <h4>{t("settings.shortcuts")}</h4>
             <button

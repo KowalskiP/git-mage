@@ -19,3 +19,4 @@ src-tauri/gen/
 .idea/
 .vscode/*
 !.vscode/extensions.json
+/src-tauri/git-tools/

@@ -1,9 +1,11 @@
+import { terminalTabChords } from "../../lib/terminalKeys";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRepos } from "../../store/repos";
 import {
   effectiveBindings,
   eventBinding,
   formatBinding,
+  IS_MAC,
   KEYMAP_ACTIONS,
   type KeymapAction,
 } from "../../lib/keymap";
@@ -135,6 +137,15 @@ export function ShortcutsPanel() {
               })}
             </section>
           ))}
+          <section className="shortcuts__group">
+            <h4>{t("terminal.tabs")}</h4>
+            {Object.entries(terminalTabChords(IS_MAC)).map(([action, chord]) => (
+              <div key={action} className="shortcut-row">
+                <span className="shortcut-label">{t(`terminal.tab.${action}`)}</span>
+                <span className="shortcut-chord"><kbd>{chord}</kbd></span>
+              </div>
+            ))}
+          </section>
         </div>
       </div>
     </div>

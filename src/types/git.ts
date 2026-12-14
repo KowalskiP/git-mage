@@ -11,6 +11,7 @@ export interface RepoMeta {
 
 export interface FileEntry {
   path: string;
+  oldPath?: string;
   /** Short git status code, e.g. "M", "A", "D", "R", "??". */
   status: string;
   staged: boolean;
@@ -27,8 +28,10 @@ export interface RepoStatus {
   conflicted: FileEntry[];
   mergeInProgress: boolean;
   rebaseInProgress: boolean;
+  rebaseAbortOnly?: boolean;
   /** In-progress sequencer op: "cherry-pick" | "revert" | "" (none). */
   sequencer: string;
+  sequencerStageableSubmodules?: string[];
 }
 
 export interface GraphEdge {
@@ -84,6 +87,7 @@ export interface Worktree {
 export interface Remote {
   name: string;
   url: string;
+  pushUrls?: string[];
 }
 
 export interface LocalBranch {
@@ -101,6 +105,8 @@ export interface BranchList {
 
 export interface FileLog {
   sha: string;
+  file: string;
+  deleted: boolean;
   summary: string;
   author: string;
   time: number;
@@ -139,12 +145,19 @@ export interface LfsStatus {
 export interface ForgeInfo {
   provider: string; // "github" | "gitlab" | "bitbucket" | "" (unknown)
   host: string;
+  remoteName?: string;
   owner: string;
   repo: string;
   hasToken: boolean;
 }
 
+export type PullRepository = Pick<ForgeInfo, "provider" | "host" | "owner" | "repo">;
+
 export interface ForgePull {
+  headSha?: string | null;
+  baseSha?: string | null;
+  headRepository?: string | null;
+  baseRepository?: string | null;
   number: number;
   title: string;
   author: string;
@@ -159,6 +172,7 @@ export interface ForgePull {
 export interface ForgeIssue {
   number: number;
   title: string;
+  description?: string;
   author: string;
   state: string;
   url: string;
@@ -187,12 +201,14 @@ export interface TermSession {
   id: string;
   cwd: string;
   title: string;
+  process?: string;
 }
 
 export interface Hunk {
   header: string;
   lines: string[];
   patch: string;
+  lfsPointer?: boolean;
 }
 
 export interface DiffSides {
@@ -252,6 +268,7 @@ export interface ConnectionInfo {
 }
 
 export interface GitflowConfig {
+  updateSubmodules: boolean;
   initialized: boolean;
   main: string;
   develop: string;

@@ -24,7 +24,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev build-essential curl wget file \
-            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+            libxdo-dev libssl-dev libdbus-1-dev libayatana-appindicator3-dev librsvg2-dev
 
       - uses: actions/setup-node@v4
         with:
@@ -57,8 +57,7 @@ jobs:
         working-directory: src-tauri
         run: cargo clippy --all-targets -- -D warnings
 
-  # Validate the Windows target compiles (menu/open-in have per-OS branches that
-  # the Linux/macOS builds never exercise). Bundling itself happens in release.yml.
+  # Exercise Windows-specific code before bundling in release.yml.
   windows-build:
     runs-on: windows-latest
     steps:
@@ -66,7 +65,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install npm deps
@@ -87,6 +86,41 @@ jobs:
         working-directory: src-tauri
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Verify pull request checkout and diff fallback
+        working-directory: src-tauri
+        shell: pwsh
+        run: |
+          $tests = @(
+            'git::ops::tests::pull_diff_fallback_fetches_a_fork_head_and_uses_the_merge_base',
+            'git::ops::tests::checks_out_the_reviewed_pull_snapshot_without_a_remote_tracking_branch',
+            'git::ops::tests::stored_credentials_are_restricted_to_their_https_hosts'
+          )
+          foreach ($test in $tests) {
+            cargo test --locked --lib $test -- --exact
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Verify the running process inside Git Bash
+        working-directory: src-tauri
+        shell: pwsh
+        run: |
+          $gitExecPath = & git --exec-path
+          if ($LASTEXITCODE -ne 0) { throw 'Git executable path is unavailable' }
+          $gitRoot = Resolve-Path (Join-Path $gitExecPath '../../..')
+          $env:GITMAGE_GIT_BASH_FIXTURE = Join-Path $gitRoot 'bin/bash.exe'
+          if (!(Test-Path -LiteralPath $env:GITMAGE_GIT_BASH_FIXTURE -PathType Leaf)) {
+            throw 'Git Bash executable is unavailable'
+          }
+          cargo test --locked --lib terminal::tests::windows_snapshot_reports_a_live_child_without_the_exe_suffix -- --exact
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --lib terminal::tests::windows_git_bash_reports_the_process_running_inside_the_shell -- --exact --ignored
+
       - name: Build (Windows, release)
         working-directory: src-tauri
-        run: cargo build --release
+        env:
+          TAURI_CONFIG: '{"identifier":"dev.gitmage.ci-${{ github.run_id }}-${{ github.run_attempt }}"}'
+        run: cargo build --locked --release --features tauri/custom-protocol
+
+      - name: Open GitMage in WebView2
+        timeout-minutes: 2
+        run: node .github/scripts/windows-webview-smoke.mjs src-tauri/target/release/gitmage.exe

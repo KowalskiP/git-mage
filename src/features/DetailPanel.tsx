@@ -1,12 +1,16 @@
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type MouseEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useRepos } from "../store/repos";
-import { commitDetail as fetchDetail } from "../ipc/commands";
+import { aiCommitDraft, aiCommitPlan, commitDetail as fetchDetail, discardAll, discardStaged, hasStagedDiscard, ignoreAndUntrack, undoStagedDiscard } from "../ipc/commands";
+import { ask } from "@tauri-apps/plugin-dialog";
+import { ContextMenu } from "./ContextMenu";
+import { CommitPlanPreview } from "./CommitPlanPreview";
 import type { CommitDetail, FileEntry } from "../types/git";
+import { DraftText, AiDraftPanel } from "./AiDraftPanel";
 import { FileTree } from "./FileTree";
 import { useT } from "../i18n/useT";
 
 interface Props {
-  onOpenFile: (file: string, sha: string, wip: boolean, staged: boolean) => void;
+  onOpenFile: (file: string, sha: string, wip: boolean, staged: boolean, oldPath?: string) => void;
   onOpenConflict: (file: string) => void;
   selectedFile: string | null;
 }
@@ -35,10 +39,16 @@ function Section({ title, count, children }: { title: string; count: number; chi
 }
 
 function CommitBox() {
-  const stagedCount = useRepos((s) => s.status?.staged.length ?? 0);
+  const t = useT();
+  const repoPath = useRepos((s) => s.selected?.path);
+  const staged = useRepos((s) => s.status?.staged);
+  const stagedCount = staged?.length ?? 0;
   const commit = useRepos((s) => s.commit);
+  const repoBusy = useRepos((s) => s.busy);
+  const messageInput = useRef<HTMLTextAreaElement>(null);
   const [msg, setMsg] = useState("");
   const [amend, setAmend] = useState(false);
+  const [showPlan, setShowPlan] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -60,20 +70,43 @@ function CommitBox() {
 
   return (
     <div className="commit-box">
-      <textarea
-        className="commit-msg"
-        placeholder="Commit message"
-        value={msg}
-        rows={3}
-        onChange={(e) => setMsg(e.target.value)}
-      />
-      {err && <div className="commit-err">{err}</div>}
+      <div className="commit-content">
+        <textarea
+          ref={messageInput}
+          className="commit-msg"
+          placeholder="Commit message"
+          value={msg}
+          rows={3}
+          onChange={(e) => setMsg(e.target.value)}
+        />
+        {err && <div className="commit-err">{err}</div>}
+        {repoPath && stagedCount > 0 && !amend && (
+          <>
+            {stagedCount > 1 && (
+              <button type="button" className="link-btn" aria-expanded={showPlan}
+                onClick={() => setShowPlan((value) => !value)}>{t("commit.compose")}</button>
+            )}
+            {showPlan && stagedCount > 1 ? (
+              <AiDraftPanel key={JSON.stringify([repoPath, staged])}
+                createDraft={(model, progress) => aiCommitPlan(repoPath, model, progress)}
+                generateLabel={t("commit.generatePlan")}
+                renderDraft={(plan) => <CommitPlanPreview key={JSON.stringify(plan)} path={repoPath}
+                  plan={plan} onApplied={() => { setShowPlan(false); setMsg(""); }} />} />
+            ) : (
+              <AiDraftPanel key={JSON.stringify([repoPath, staged, "message"])}
+                createDraft={async (model) => ({ body: await aiCommitDraft(repoPath, model) })}
+                renderDraft={(draft) => <DraftText body={draft.body} />}
+                onApply={(draft) => { setMsg(draft.body); messageInput.current?.focus(); }} />
+            )}
+          </>
+        )}
+      </div>
       <div className="commit-actions">
         <label className="amend">
           <input type="checkbox" checked={amend} onChange={(e) => setAmend(e.target.checked)} />
           Amend
         </label>
-        <button className="btn" disabled={!canCommit || busy} onClick={doCommit}>
+        <button className="btn" disabled={!canCommit || busy || !!repoBusy} onClick={doCommit}>
           {busy ? "Committing…" : amend ? "Amend commit" : `Commit ${stagedCount} file${stagedCount === 1 ? "" : "s"}`}
         </button>
       </div>
@@ -86,12 +119,15 @@ export function DetailPanel({ onOpenFile, onOpenConflict, selectedFile }: Props)
   const selectedSha = useRepos((s) => s.selectedSha);
   const graph = useRepos((s) => s.graph);
   const status = useRepos((s) => s.status);
-  const repo = useRepos((s) => s.selected);
+  const submodules = useRepos((s) => s.submodules);
+  const repoPath = useRepos((s) => s.selected?.path);
   const stage = useRepos((s) => s.stage);
   const unstage = useRepos((s) => s.unstage);
   const stageAll = useRepos((s) => s.stageAll);
   const unstageAll = useRepos((s) => s.unstageAll);
   const resolveConflict = useRepos((s) => s.resolveConflict);
+  const markConflictResolved = useRepos((s) => s.markConflictResolved);
+  const repoBusy = useRepos((s) => s.busy);
   const mergeContinue = useRepos((s) => s.mergeContinue);
   const mergeAbort = useRepos((s) => s.mergeAbort);
   const rebaseContinue = useRepos((s) => s.rebaseContinue);
@@ -99,28 +135,166 @@ export function DetailPanel({ onOpenFile, onOpenConflict, selectedFile }: Props)
   const sequencerContinue = useRepos((s) => s.sequencerContinue);
   const sequencerAbort = useRepos((s) => s.sequencerAbort);
 
+  const [marked, setMarked] = useState<Set<string>>(new Set());
+  const [fileMenu, setFileMenu] = useState<{ x: number; y: number; files: string[] }>();
+  useEffect(() => {
+    setMarked(new Set());
+    setFileMenu(undefined);
+  }, [repoPath]);
+
+  const [discardRepo, setDiscardRepo] = useState<string>();
+  useEffect(() => {
+    let active = true;
+    if (repoPath) {
+      void hasStagedDiscard(repoPath).then(
+        (available) => { if (active) setDiscardRepo(available ? repoPath : undefined); },
+        () => { if (active) setDiscardRepo(undefined); },
+      );
+    }
+    return () => { active = false; };
+  }, [repoPath]);
+
+  function markFile(path: string) {
+    setMarked((previous) => {
+      const next = new Set(previous);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }
+
+  function showFileMenu(event: MouseEvent, path: string) {
+    event.preventDefault();
+    event.stopPropagation();
+    const visible = new Set([...status?.staged ?? [], ...status?.unstaged ?? [], ...status?.untracked ?? []]
+      .map((entry) => entry.path));
+    const files = marked.has(path) ? [...marked].filter((file) => visible.has(file)) : [path];
+    setFileMenu({ x: event.clientX, y: event.clientY, files });
+  }
+
+  async function ignoreFiles(files: string[]) {
+    if (!repoPath || !files.length || useRepos.getState().busy) return;
+    try {
+      if (!await ask(t("ignore.confirm", { n: files.length }), { kind: "warning", title: t("ignore.action") })) return;
+      const state = useRepos.getState();
+      if (state.selected?.path !== repoPath || state.busy) return;
+      useRepos.setState({ busy: t("ignore.action"), error: null });
+      try {
+        await ignoreAndUntrack(repoPath, files);
+        setMarked(new Set());
+      } finally {
+        const current = useRepos.getState();
+        if (current.selected?.path === repoPath) await Promise.all([current.refreshStatus(), current.loadGraph()]);
+        useRepos.setState({ busy: null });
+      }
+    } catch (failure) {
+      useRepos.setState({ error: String(failure) });
+    }
+  }
+
+  const menuStaged = fileMenu?.files.map((file) => status?.staged.find((entry) => entry.path === file));
+
+  async function discardWorkingChanges() {
+    if (!repoPath || useRepos.getState().busy) return;
+    const label = t("discard.all");
+    try {
+      if (!await ask(t("discard.confirmAll"), { kind: "warning", title: label })) return;
+      const state = useRepos.getState();
+      if (state.selected?.path !== repoPath || state.busy) return;
+      useRepos.setState({ busy: label, error: null });
+      try {
+        await discardAll(repoPath);
+        setMarked(new Set());
+      } finally {
+        const current = useRepos.getState();
+        try {
+          if (current.selected?.path === repoPath) {
+            await Promise.all([current.refreshStatus(), current.loadGraph(), current.loadSubmodules()]);
+          }
+        } finally {
+          useRepos.setState({ busy: null });
+        }
+      }
+    } catch (failure) {
+      useRepos.setState({ error: String(failure) });
+    }
+  }
+
+  async function changeStagedDiscard(entries?: FileEntry[]) {
+    if (!repoPath || useRepos.getState().busy) return;
+    const label = t(entries ? "discard.staged" : "discard.undo");
+    try {
+      if (entries && !await ask(t("discard.confirm", { n: entries.length }), { kind: "warning", title: label })) return;
+      const state = useRepos.getState();
+      if (state.selected?.path !== repoPath || state.busy) return;
+      useRepos.setState({ busy: label, error: null });
+      try {
+        if (entries) {
+          const paths = entries.flatMap(({ path, status, oldPath }) =>
+            status.startsWith("R") && oldPath ? [oldPath, path] : [path]);
+          await discardStaged(repoPath, paths);
+          setMarked(new Set());
+        } else {
+          await undoStagedDiscard(repoPath);
+        }
+      } finally {
+        const current = useRepos.getState();
+        try {
+          if (current.selected?.path === repoPath) {
+            await Promise.all([
+              current.refreshStatus(),
+              current.loadGraph(),
+              hasStagedDiscard(repoPath).then(
+                (available) => { if (useRepos.getState().selected?.path === repoPath) setDiscardRepo(available ? repoPath : undefined); },
+                () => { if (useRepos.getState().selected?.path === repoPath) setDiscardRepo(undefined); },
+              ),
+            ]);
+          }
+        } finally {
+          useRepos.setState({ busy: null });
+        }
+      }
+    } catch (failure) {
+      useRepos.setState({ error: String(failure) });
+    }
+  }
+
+  const undoDiscardButton = repoPath && discardRepo === repoPath && (
+    <button className="link-btn" disabled={!!repoBusy} onClick={() => void changeStagedDiscard()}>
+      {t("discard.undo")}
+    </button>
+  );
+
+  const changeActions = { marked, onMark: markFile, onFileMenu: showFileMenu };
+
   const [mode, setMode] = useState<"path" | "tree">("path");
-  const [detail, setDetail] = useState<CommitDetail | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState<{
+    path: string;
+    sha: string;
+    detail?: CommitDetail;
+    error?: string;
+  }>();
 
   const row = useMemo(() => graph.find((r) => r.sha === selectedSha) ?? null, [graph, selectedSha]);
+  const hasRow = !!row;
   const isWip = row?.wip ?? false;
 
+  const current = result?.path === repoPath && result?.sha === selectedSha ? result : undefined;
+  const detail = current?.detail;
+  const loading = !!repoPath && !!selectedSha && !isWip && !current;
+
   useEffect(() => {
-    if (!repo || !selectedSha || isWip) {
-      setDetail(null);
+    if (!repoPath || !selectedSha || !hasRow || isWip) {
+      setResult(undefined);
       return;
     }
     let alive = true;
-    setLoading(true);
-    fetchDetail(repo.path, selectedSha)
-      .then((d) => alive && setDetail(d))
-      .catch(() => alive && setDetail(null))
-      .finally(() => alive && setLoading(false));
-    return () => {
-      alive = false;
-    };
-  }, [repo, selectedSha, isWip]);
+    fetchDetail(repoPath, selectedSha).then(
+      (detail) => { if (alive) setResult({ path: repoPath, sha: selectedSha, detail }); },
+      (failure: unknown) => { if (alive) setResult({ path: repoPath, sha: selectedSha, error: String(failure) }); },
+    );
+    return () => { alive = false; };
+  }, [repoPath, selectedSha, hasRow, isWip]);
 
   const commitFiles = detail?.files ?? [];
   const commitGroups = useMemo(() => {
@@ -137,11 +311,15 @@ export function DetailPanel({ onOpenFile, onOpenConflict, selectedFile }: Props)
   }, [commitFiles, t]);
 
   if (!selectedSha || !row) {
-    return <div className="detail-panel detail-panel--empty">{t("detail.selectCommit")}</div>;
+    return <div className="detail-panel detail-panel--empty">{t("detail.selectCommit")}{undoDiscardButton}</div>;
   }
 
-  const openUnstaged = (f: string) => onOpenFile(f, selectedSha, isWip, false);
-  const openStaged = (f: string) => onOpenFile(f, selectedSha, isWip, true);
+  const openUnstaged = (f: string) => {
+    const files = isWip ? status?.unstaged : commitFiles;
+    onOpenFile(f, selectedSha, isWip, false, files?.find((entry) => entry.path === f)?.oldPath);
+  };
+  const openStaged = (f: string) =>
+    onOpenFile(f, selectedSha, isWip, true, status?.staged.find((entry) => entry.path === f)?.oldPath);
   const wipTotal = status
     ? status.staged.length + status.unstaged.length + status.untracked.length
     : 0;
@@ -149,7 +327,12 @@ export function DetailPanel({ onOpenFile, onOpenConflict, selectedFile }: Props)
   const conflicted = status?.conflicted ?? [];
   const mergeInProgress = status?.mergeInProgress ?? false;
   const rebaseInProgress = status?.rebaseInProgress ?? false;
+  const rebaseAbortOnly = status?.rebaseAbortOnly ?? false;
   const sequencer = status?.sequencer ?? "";
+  const stageableSubmodules = status?.sequencerStageableSubmodules;
+  const canStageAndContinue = !!stageableSubmodules?.length
+    && stageableSubmodules.length === conflicted.length
+    && conflicted.every(({ path }) => stageableSubmodules.includes(path));
   const opInProgress = mergeInProgress || rebaseInProgress || !!sequencer;
   const opLabel = sequencer || (rebaseInProgress ? "Rebase" : "Merge");
   const opContinue = sequencer
@@ -204,6 +387,7 @@ export function DetailPanel({ onOpenFile, onOpenConflict, selectedFile }: Props)
       </div>
 
       <div className="detail-toolbar">
+        {undoDiscardButton}
         {isWip ? (
           <div className="bulk">
             <button className="link-btn" onClick={() => stageAll()}>
@@ -211,6 +395,11 @@ export function DetailPanel({ onOpenFile, onOpenConflict, selectedFile }: Props)
             </button>
             <button className="link-btn" onClick={() => unstageAll()}>
               Unstage all
+            </button>
+            <button className="link-btn link-btn--danger"
+              disabled={!!repoBusy || opInProgress || !status || status.staged.length + status.unstaged.length === 0}
+              onClick={() => void discardWorkingChanges()}>
+              {t("discard.all")}
             </button>
           </div>
         ) : (
@@ -234,11 +423,11 @@ export function DetailPanel({ onOpenFile, onOpenConflict, selectedFile }: Props)
         </div>
       </div>
 
-      {isWip && opInProgress && (
+      {opInProgress && (
         <div className="merge-banner">
           <span className="merge-banner__label">
             {t("op.inProgress", { op: opLabel })}
-            {conflicted.length > 0
+            {rebaseAbortOnly ? ` — ${t("op.rebaseAbortOnly")}` : conflicted.length > 0
               ? ` — ${t("op.conflictsLeft", { n: conflicted.length })}`
               : ` — ${t("op.allResolved")}`}
           </span>
@@ -246,20 +435,25 @@ export function DetailPanel({ onOpenFile, onOpenConflict, selectedFile }: Props)
             <button className="tbtn" onClick={() => opAbort()}>
               {t("common.abort")}
             </button>
-            <button
-              className="tbtn tbtn--primary"
-              disabled={conflicted.length > 0}
-              onClick={() => opContinue()}
-            >
-              {opContinueLabel}
-            </button>
+            {!rebaseAbortOnly && (
+              <button
+                className="tbtn tbtn--primary"
+                disabled={conflicted.length > 0 && !canStageAndContinue}
+                title={canStageAndContinue ? stageableSubmodules.join("\n") : undefined}
+                onClick={() => canStageAndContinue ? sequencerContinue(stageableSubmodules) : opContinue()}
+              >
+                {canStageAndContinue ? t("op.stageContinue") : opContinueLabel}
+              </button>
+            )}
           </div>
         </div>
       )}
 
-      <div className="detail-files">
+      <div className="detail-files" role="region" aria-label={t("detail.files")} tabIndex={0}>
         {loading ? (
           <div className="graph-msg">{t("common.loading")}</div>
+        ) : current?.error ? (
+          <div className="graph-msg" role="alert">{current.error}</div>
         ) : isWip ? (
           <>
             {conflicted.length > 0 && (
@@ -275,20 +469,22 @@ export function DetailPanel({ onOpenFile, onOpenConflict, selectedFile }: Props)
                       title={f.path}
                     >
                       <span className="fstat fstat-D">!</span>
-                      <span className="file-row__path" onClick={() => onOpenConflict(f.path)}>
+                      <span className="file-row__path" onClick={submodules.some(({ path }) => path === f.path)
+                        ? undefined : () => onOpenConflict(f.path)}>
                         {f.path}
                       </span>
                       <span className="conflict-actions">
-                        <button className="link-btn" onClick={() => resolveConflict(f.path, true)}>
+                        <button className="link-btn" disabled={!!repoBusy} onClick={() => resolveConflict(f.path, true)}>
                           ours
                         </button>
-                        <button className="link-btn" onClick={() => resolveConflict(f.path, false)}>
+                        <button className="link-btn" disabled={!!repoBusy} onClick={() => resolveConflict(f.path, false)}>
                           theirs
                         </button>
                         <button
                           className="link-btn"
                           title="Mark resolved"
-                          onClick={() => stage([f.path])}
+                          disabled={!!repoBusy}
+                          onClick={() => markConflictResolved(f.path)}
                         >
                           ✓
                         </button>
@@ -304,6 +500,7 @@ export function DetailPanel({ onOpenFile, onOpenConflict, selectedFile }: Props)
                 mode={mode}
                 selected={selectedFile}
                 onSelect={openStaged}
+                {...changeActions}
                 action="unstage"
                 onAction={(f) => unstage([f])}
               />
@@ -314,6 +511,7 @@ export function DetailPanel({ onOpenFile, onOpenConflict, selectedFile }: Props)
                 mode={mode}
                 selected={selectedFile}
                 onSelect={openUnstaged}
+                {...changeActions}
                 action="stage"
                 onAction={(f) => stage([f])}
               />
@@ -324,6 +522,7 @@ export function DetailPanel({ onOpenFile, onOpenConflict, selectedFile }: Props)
                 mode={mode}
                 selected={selectedFile}
                 onSelect={openUnstaged}
+                {...changeActions}
                 action="stage"
                 onAction={(f) => stage([f])}
               />
@@ -344,7 +543,16 @@ export function DetailPanel({ onOpenFile, onOpenConflict, selectedFile }: Props)
         )}
       </div>
 
-      {isWip && <CommitBox />}
+      {isWip && <CommitBox key={repoPath} />}
+      {isWip && fileMenu && (
+        <ContextMenu x={fileMenu.x} y={fileMenu.y} onClose={() => setFileMenu(undefined)}
+          items={[
+            ...(menuStaged?.length && menuStaged.every((entry): entry is FileEntry => !!entry)
+              ? [{ label: t("discard.staged"), onClick: () => void changeStagedDiscard(menuStaged) }]
+              : []),
+            { label: t("ignore.action"), onClick: () => void ignoreFiles(fileMenu.files) },
+          ]} />
+      )}
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 
 interface Props {
   title: string;
@@ -7,16 +7,17 @@ interface Props {
   submitLabel?: string;
   onSubmit: (value: string) => void;
   onCancel: () => void;
+  children?: ReactNode;
 }
 
-export function PromptModal({ title, placeholder, initial, submitLabel, onSubmit, onCancel }: Props) {
+export function PromptModal({ title, placeholder, initial, submitLabel, onSubmit, onCancel, children }: Props) {
   const [v, setV] = useState(initial ?? "");
   const ok = () => {
     if (v.trim()) onSubmit(v.trim());
   };
   return (
     <div className="modal-backdrop" onClick={onCancel}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div className="modal" role="dialog" aria-modal="true" aria-label={title} onClick={(e) => e.stopPropagation()}>
         <h3>{title}</h3>
         <input
           className="modal-input"
@@ -29,6 +30,7 @@ export function PromptModal({ title, placeholder, initial, submitLabel, onSubmit
             if (e.key === "Escape") onCancel();
           }}
         />
+        {children}
         <div className="modal-actions">
           <button className="tbtn" onClick={onCancel}>
             Cancel

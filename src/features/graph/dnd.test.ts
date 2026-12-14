@@ -39,12 +39,12 @@ describe("buildDropMenu", () => {
 
   it("integrates a remote branch only into the current branch", () => {
     const acts = buildDropMenu(
-      { name: "origin/main", kind: "remote" },
+      { name: "team/origin/main", kind: "remote" },
       { sha: "beef123", current: "work" },
     );
     expect(acts).toHaveLength(2);
-    expect(acts[0]).toMatchObject({ type: "merge", from: "origin/main", into: "work" });
-    expect(acts[1]).toMatchObject({ type: "rebase", branch: "work", onto: "origin/main" });
+    expect(acts[0]).toMatchObject({ type: "merge", from: "refs/remotes/team/origin/main", into: "work" });
+    expect(acts[1]).toMatchObject({ type: "rebase", branch: "work", onto: "refs/remotes/team/origin/main" });
   });
 
   it("offers nothing for a remote source with no current branch", () => {

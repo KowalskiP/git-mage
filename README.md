@@ -6,7 +6,7 @@ interactive rebase, worktrees, embedded terminal, forge integrations, and
 **orchestration of external AI coding agents** (Claude Code, Codex, OpenCode, …)
 in isolated worktrees.
 
-No cloud. No built-in AI API calls. No paywall. No telemetry.
+No required cloud account. Cloud AI integrations are optional. No paywall. No telemetry.
 
 > Full product spec: [`docs/SPEC.md`](docs/SPEC.md).
 
@@ -49,27 +49,68 @@ No cloud. No built-in AI API calls. No paywall. No telemetry.
   **interface-scale** control.
 - **Icon styles** — clean **Modern** (Lucide) or a **Fantasy** set (game-icons.net).
 
+## Integration support
+
+| Integration | Automated coverage | Live verification |
+|---|---|---|
+| GitHub.com | PR lists and diffs, request creation, merge rules and confirmation | Authenticated PR reads and a merge through Review Queue verified on GitHub.com. |
+| GitHub Enterprise Server | Bearer authentication on the first `/api/v3/user` request, authenticated PR listing, custom host and port, and PR creation request format | Unverified on a live Enterprise instance. |
+| GitLab | OAuth callback and token refresh, repository pagination and simulated MR creation | Authenticated workflows unverified on a live instance. |
+| Bitbucket Cloud | Workspace and repository responses, link validation and simulated PR creation | Authenticated workflows unverified on a live account. |
+| Azure DevOps | Session refresh, PR pagination, repository identity and file diff handling | Authenticated workflows unverified on a live organization. |
+| Jira Cloud and Data Center | Project pagination and response decoding, Data Center URL and credential handling | Authenticated workflows unverified on a live site. |
+| OpenAI, Azure OpenAI, Anthropic and Google Gemini | Request and response formats, model catalogs and Anthropic streaming | Generation unverified with live credentials. |
+
+Automated checks use local HTTP servers or fixture responses. Public API reachability alone does not count as authenticated verification.
+
 ## Stack
 
 | Layer | Tech |
 |---|---|
 | Shell | Tauri 2 |
 | Backend | Rust (tokio) |
-| Git (read / graph) | gitoxide (`gix`) + system `git` |
-| Git (write / network / rebase / hooks) | system `git` |
+| Git operations and commit graph | Bundled Git by default, with a custom executable in Settings |
 | Terminals & agents | `portable-pty` + `@xterm/xterm` |
 | Forge APIs | `reqwest` |
 | Secrets | system keychain (`keyring`) |
 | Frontend | React 18 + TypeScript + Zustand |
 | Storage | SQLite (`rusqlite`, WAL) + TOML config |
 
-## Prerequisites
+## Managed AI provider settings
+
+A deployment administrator can provision optional cloud AI credentials in
+`managed-ai.json`. GitMage reads this file from:
+
+| Platform | Location |
+|---|---|
+| macOS | `/Library/Application Support/GitMage/managed-ai.json` |
+| Linux | `/etc/gitmage/managed-ai.json` |
+| Windows | `%ProgramData%\GitMage\managed-ai.json` |
+
+Restrict read access to the intended GitMage users and write access to
+administrators. On macOS and Linux, the file must be owned by root with group
+and other write bits disabled. On Windows, apply these restrictions using the
+directory and file ACLs.
+
+The JSON object accepts optional `openai`, `anthropic`, and `gemini` string
+keys. For Azure OpenAI, use an `azure` object with `endpoint`, `deployment`,
+and `key`. Managed credentials take precedence for the configured provider.
+Preferences identifies managed entries and permits editing personal entries
+for other providers.
+
+## Development prerequisites
 
 - **Node.js** ≥ 18 and npm
 - **Rust** (stable) — install via [rustup](https://rustup.rs)
 - **git** and (optional) **git-lfs** on `PATH`
 - Platform deps for Tauri 2 — see https://v2.tauri.app/start/prerequisites/
   (macOS: Xcode Command Line Tools)
+- On Linux, install the D-Bus development headers (`libdbus-1-dev` on
+  Debian and Ubuntu). Saving credentials requires a Secret Service provider
+  in the desktop session, such as GNOME Keyring or KWallet.
+
+The release workflow bundles Git and Git LFS. A local development build uses
+`git` and `git-lfs` from `PATH` unless a Git executable is selected in Settings.
 
 ## Develop
 

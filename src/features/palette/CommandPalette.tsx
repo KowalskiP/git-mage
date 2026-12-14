@@ -2,6 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useRepos } from "../../store/repos";
 import { useT } from "../../i18n/useT";
 import { fuzzyScore } from "../../lib/fuzzy";
+import { exportRepoPatch } from "../graph/patchExport";
+import { PromptModal } from "../PromptModal";
+import { CloudPatchModal } from "../forge/CloudPatchModal";
+import { PublishCloudPatchModal } from "../forge/PublishCloudPatchModal";
 
 interface Cmd {
   id: string;
@@ -17,10 +21,15 @@ interface Cmd {
  */
 export function CommandPalette() {
   const t = useT();
+  const applyPatchTitle = t("patch.apply");
+  const commitPatchTitle = t("patch.applyCommit");
+  const createPatchTitle = t("patch.create");
   const open = useRepos((s) => s.paletteOpen);
   const setPalette = useRepos((s) => s.setPalette);
 
   const selected = useRepos((s) => s.selected);
+  const branch = useRepos((s) => s.status?.branch);
+  const selectedSha = useRepos((s) => s.selectedSha);
   const repos = useRepos((s) => s.repos);
   const branches = useRepos((s) => s.branches);
   const stashes = useRepos((s) => s.stashes);
@@ -28,6 +37,9 @@ export function CommandPalette() {
 
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
+  const [patchTarget, setPatchTarget] = useState<typeof selected>(null);
+  const [cloudPatchTarget, setCloudPatchTarget] = useState<{ path: string; branch: string }>();
+  const [cloudPatchSource, setCloudPatchSource] = useState<{ path: string; commit: string | null }>();
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
 
@@ -55,8 +67,26 @@ export function CommandPalette() {
         { id: "fetch", title: "Fetch", hint: repo, run: wrap(() => s.fetch()) },
         { id: "pull", title: "Pull", hint: repo, run: wrap(() => s.pull()) },
         { id: "push", title: "Push", hint: repo, run: wrap(() => s.push()) },
+        { id: "apply-patch", title: applyPatchTitle, hint: repo, run: wrap(() => s.applyPatch()) },
+        { id: "apply-commit-patch", title: commitPatchTitle, hint: repo, run: wrap(() => setPatchTarget(selected)) },
+        ...(branch ? [{
+          id: "open-cloud-patch",
+          title: "Open Cloud Patch…",
+          hint: repo,
+          run: wrap(() => setCloudPatchTarget({ path: selected.path, branch })),
+        }] : []),
+        { id: "publish-staged-cloud-patch", title: "Publish staged changes as Cloud Patch…", hint: repo,
+          run: wrap(() => setCloudPatchSource({ path: selected.path, commit: null })) },
+        ...(selectedSha && /^(?:[\da-f]{40}|[\da-f]{64})$/i.test(selectedSha) ? [{
+          id: "publish-selected-cloud-patch",
+          title: "Publish selected commit as Cloud Patch…",
+          hint: repo,
+          run: wrap(() => setCloudPatchSource({ path: selected.path, commit: selectedSha })),
+        }] : []),
+        { id: "create-patch", title: createPatchTitle, hint: repo, run: wrap(() => void exportRepoPatch(selected.path, [], true)) },
         { id: "stash", title: "Stash changes", hint: repo, run: wrap(() => s.stashSave(null, false)) },
-        { id: "undo", title: "Undo last action", hint: "commit / checkout", run: wrap(() => s.undo()) },
+        { id: "undo", title: "Undo last action", hint: "commit / checkout / GitFlow / detached HEAD", run: wrap(() => s.undo()) },
+        { id: "redo", title: "Redo last action", hint: "detached HEAD", run: wrap(() => s.undo("redo")) },
         { id: "stage-all", title: "Stage all", hint: repo, run: wrap(() => s.stageAll()) },
         { id: "unstage-all", title: "Unstage all", hint: repo, run: wrap(() => s.unstageAll()) },
         {
@@ -120,12 +150,12 @@ export function CommandPalette() {
         id: `open:${r.path}`,
         title: `Open repo: ${r.alias ?? r.name}`,
         hint: "repo",
-        run: wrap(() => s.select(r)),
+        run: wrap(() => s.openRepo(r.path)),
       });
     }
 
     return cmds;
-  }, [selected, repos, branches, stashes, submodules, setPalette]);
+  }, [selected, branch, selectedSha, repos, branches, stashes, submodules, setPalette, applyPatchTitle, commitPatchTitle, createPatchTitle]);
 
   const results = useMemo(() => {
     return commands
@@ -153,10 +183,32 @@ export function CommandPalette() {
   // Keep the active row scrolled into view.
   useEffect(() => {
     const el = listRef.current?.children[active] as HTMLElement | undefined;
-    el?.scrollIntoView({ block: "nearest" });
+    el?.scrollIntoView?.({ block: "nearest" });
   }, [active]);
 
-  if (!open) return null;
+  if (!open) {
+    if (cloudPatchTarget) {
+      return <CloudPatchModal {...cloudPatchTarget} onClose={() => setCloudPatchTarget(undefined)} />;
+    }
+    if (cloudPatchSource) {
+      return <PublishCloudPatchModal {...cloudPatchSource} onClose={() => setCloudPatchSource(undefined)} />;
+    }
+    if (!patchTarget || patchTarget !== selected) return null;
+    return (
+      <PromptModal
+        title={commitPatchTitle}
+        placeholder={t("patch.commitMessage")}
+        submitLabel={t("patch.chooseFile")}
+        onCancel={() => setPatchTarget(null)}
+        onSubmit={(message) => {
+          setPatchTarget(null);
+          if (useRepos.getState().selected === patchTarget) {
+            void useRepos.getState().applyPatch(message);
+          }
+        }}
+      />
+    );
+  }
 
   const onKey = (e: React.KeyboardEvent) => {
     if (e.key === "Escape") {

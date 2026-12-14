@@ -9,6 +9,7 @@ import { useT } from "../../i18n/useT";
 export function GraphActions() {
   const t = useT();
   const busy = useRepos((s) => s.busy);
+  const applyPatch = useRepos((s) => s.applyPatch);
   const fetch = useRepos((s) => s.fetch);
   const pull = useRepos((s) => s.pull);
   const push = useRepos((s) => s.push);
@@ -34,6 +35,7 @@ export function GraphActions() {
           <span>{it.label}</span>
         </button>
       ))}
+      <button className="gbtn" disabled={!!busy} onClick={() => void applyPatch()}>{t("patch.apply")}</button>
       {pinnedRefs.length > 0 ? (
         <button
           className="graph-filter-chip"

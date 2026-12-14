@@ -8,6 +8,8 @@ pub enum AppError {
     Db(#[from] rusqlite::Error),
     #[error("git error: {0}")]
     Git(String),
+    #[error("Authentication failed. Reconnect in the integration panel.")]
+    ForgeUnauthorized,
     #[error("{0}")]
     Msg(String),
 }

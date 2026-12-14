@@ -75,16 +75,17 @@ export function buildDropMenu(src: DragRef, target: DropTarget): DropAction[] {
     }
   } else if (target.current) {
     // A remote branch can't be checked out/moved; only integrate it into HEAD.
+    const trackingRef = `refs/remotes/${src.name}`;
     out.push({
       type: "merge",
-      from: src.name,
+      from: trackingRef,
       into: target.current,
       label: `Merge ${src.name} into ${target.current}`,
     });
     out.push({
       type: "rebase",
       branch: target.current,
-      onto: src.name,
+      onto: trackingRef,
       label: `Rebase ${target.current} onto ${src.name}`,
     });
   }

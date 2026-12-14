@@ -16,8 +16,8 @@ struct HttpsCred {
     password: String,
 }
 
-fn entry(account: &str) -> AppResult<keyring::Entry> {
-    keyring::Entry::new(KEYCHAIN_SERVICE, account)
+fn entry(account: &str) -> AppResult<crate::credentials::Entry> {
+    crate::credentials::Entry::new(KEYCHAIN_SERVICE, account)
         .map_err(|e| AppError::Msg(format!("keychain: {e}")))
 }
 

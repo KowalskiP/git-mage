@@ -32,7 +32,15 @@ body {
 
 .app {
   display: flex;
+  flex-direction: column;
   height: 100vh;
+  overflow: hidden;
+}
+
+.app__workspace {
+  display: flex;
+  flex: 1;
+  min-height: 0;
   overflow: hidden;
 }
 
@@ -155,7 +163,8 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.repo-search {
+.repo-search,
+.exp-search {
   margin: 8px 12px 4px;
   background: var(--bg-elev);
   border: 1px solid var(--border);
@@ -165,8 +174,12 @@ body {
   color: var(--text);
   outline: none;
 }
-.repo-search:focus {
+.repo-search:focus,
+.exp-search:focus {
   border-color: var(--accent);
+}
+.exp-search {
+  width: calc(100% - 24px);
 }
 .repo-group {
   padding: 8px 12px 2px;
@@ -254,6 +267,12 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.exp-search {
+  padding: 6px 10px;
+}
+.exp-search input {
+  width: 100%;
 }
 .exp-sections {
   flex: 1;
@@ -687,6 +706,8 @@ body {
 }
 .repo-view__tabs {
   display: flex;
+  flex: 0 0 auto;
+  overflow-x: auto;
   align-items: center;
   gap: 4px;
   padding: 8px 12px;
@@ -702,7 +723,12 @@ body {
   font-size: 12px;
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 2px;
+}
+.tab small {
+  color: var(--text-dim);
 }
 .tab:hover {
   background: var(--bg-hover);
@@ -754,6 +780,28 @@ body {
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
+}
+
+.merge-target-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.merge-target-status label {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.merge-target-status select {
+  max-width: min(28ch, 100%);
 }
 
 /* Icon-over-label button (graph actions + toolbar). */
@@ -943,6 +991,25 @@ body {
 .commit-row--wip {
   gap: 8px;
 }
+.worktree-wip-label {
+  min-width: 0;
+  flex: 1;
+  background: none;
+  border: none;
+  text-align: left;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.worktree-wip-open,
+.commit-row--wip .wip-count {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
 .wip-label {
   color: var(--accent);
   font-weight: 600;
@@ -965,6 +1032,18 @@ body {
   flex-direction: column;
   min-height: 0;
 }
+.range-patch-panel {
+  padding: 12px;
+  min-height: 0;
+}
+
+.range-patch-panel pre {
+  flex: 1;
+  overflow: auto;
+  white-space: pre;
+  user-select: text;
+}
+
 .detail-panel--empty {
   align-items: center;
   justify-content: center;
@@ -1179,9 +1258,20 @@ body {
 .detail-files .status-section {
   margin: 0 0 6px;
 }
+.detail-files .file-list {
+  width: max-content;
+  min-width: 100%;
+}
+.detail-files .file-row__path {
+  flex: 1 0 auto;
+}
+.detail-files .treedir__chev {
+  flex: 0 0 10px;
+}
 .detail-files .status-section h3 {
   position: sticky;
   top: 0;
+  left: 0;
   z-index: 1;
   background: var(--bg-elev);
   padding: 6px 12px 4px;
@@ -1226,7 +1316,16 @@ body {
   justify-content: center;
   flex: 0 0 auto;
 }
-.file-row:hover .row-action {
+.detail-files .row-action,
+.detail-files .conflict-actions {
+  position: sticky;
+  right: 12px;
+}
+.detail-files .conflict-actions {
+  background: var(--bg-elev);
+}
+.file-row:hover .row-action,
+.row-action:focus-visible {
   opacity: 1;
 }
 .row-action:hover {
@@ -1254,7 +1353,16 @@ body {
 .commit-box {
   border-top: 1px solid var(--border);
   padding: 10px 12px;
-  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  max-height: 65%;
+  min-height: 0;
+  box-sizing: border-box;
+}
+.commit-content {
+  min-height: 0;
+  overflow: auto;
 }
 .commit-msg {
   width: 100%;
@@ -1282,6 +1390,7 @@ body {
   align-items: center;
   justify-content: space-between;
   margin-top: 8px;
+  flex: 0 0 auto;
 }
 .amend {
   display: flex;
@@ -1619,6 +1728,10 @@ body {
   gap: 8px;
   margin-top: 10px;
 }
+.pr-branches .modal-input {
+  min-width: 0;
+  text-overflow: ellipsis;
+}
 .pr-arrow {
   color: var(--text-dim);
   flex: 0 0 auto;
@@ -1812,6 +1925,21 @@ body {
   display: flex;
   gap: 8px;
   flex: 0 0 auto;
+}
+.worktree-indicators {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+}
+.worktree-indicators:not(:empty) {
+  margin-inline-start: 4px;
+}
+.worktree-indicators__dirty {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
 }
 .wt-tag {
   font-size: 10px;
@@ -2419,6 +2547,16 @@ body {
   padding: 8px 12px;
   border-bottom: 1px solid var(--border);
 }
+.agent-view__subnav {
+  flex-wrap: wrap;
+}
+.agent-view__subnav .term-tabs {
+  flex: 1;
+  min-width: 0;
+}
+.agent-view__subnav .new-session {
+  flex: 0 0 auto;
+}
 .agent-view__title {
   font-size: 13px;
 }
@@ -2473,6 +2611,7 @@ body {
 }
 .term-tabs {
   display: flex;
+  overflow-x: auto;
   align-items: center;
   gap: 2px;
   padding: 4px 6px;
@@ -2480,6 +2619,7 @@ body {
 }
 .term-tab {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 6px;
   padding: 3px 8px;
@@ -2495,6 +2635,14 @@ body {
 .term-tab--on {
   background: var(--bg-hover);
   color: var(--text);
+}
+.term-tab__label {
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  cursor: pointer;
 }
 .term-tab__close {
   background: none;
@@ -2807,14 +2955,15 @@ body {
 
 /* Toasts */
 .toaster {
-  position: fixed;
-  bottom: 16px;
-  right: 16px;
+  position: relative;
   z-index: 300;
   display: flex;
   flex-direction: column;
+  flex: none;
+  align-self: flex-end;
   gap: 8px;
-  max-width: 420px;
+  margin: 0 16px 12px;
+  max-width: min(420px, calc(100% - 32px));
 }
 .toast {
   display: flex;
@@ -3252,4 +3401,105 @@ body {
   padding: 10px 14px;
   border-top: 1px solid var(--border);
   flex: 0 0 auto;
+}
+
+.pull-diff-modal {
+  width: min(94vw, 1100px);
+}
+
+.pull-diff-modal pre {
+  max-height: 65vh;
+  overflow: auto;
+  white-space: pre;
+}
+
+.hunk__line-select {
+  margin: 0 8px 0 0;
+  vertical-align: middle;
+}
+
+.pull-fields {
+  padding: 8px 0;
+  max-height: 28vh;
+  overflow: auto;
+}
+
+.pr-field-choice {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.jira-panel {
+  min-height: 0;
+  overflow: auto;
+  padding: 0 8px 8px;
+}
+
+.diff-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.diff-search input {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 8px;
+}
+.diff-search [role="status"] {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.hunk__head {
+  user-select: none;
+}
+
+.cflt-suggestion {
+  grid-column: 1 / -1;
+}
+
+.commit-plan {
+  max-height: 220px;
+  overflow: auto;
+  margin: 0;
+  padding-inline-start: 22px;
+  overflow-wrap: anywhere;
+}
+
+.file-row--marked {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.agent-permission__input {
+  max-height: 12rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.agent-status-tools > summary svg {
+  vertical-align: text-bottom;
+  margin-inline-end: 4px;
+}
+
+.agent-status-tools__row {
+  margin-block: 8px;
+}
+
+.clone-repositories {
+  max-height: 12rem;
+  overflow: auto;
+  list-style: none;
+  padding-inline-start: 0;
+}
+
+.azure-file-diff {
+  overflow: auto;
+  max-height: 20rem;
 }

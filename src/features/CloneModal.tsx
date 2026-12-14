@@ -1,3 +1,7 @@
+import { AzureDevOpsPanel } from "./forge/AzureDevOpsPanel";
+import type { CloneProvider } from "../ipc/commands";
+import { BitbucketClonePicker } from "./forge/BitbucketClonePicker";
+import { HostedClonePicker } from "./forge/HostedClonePicker";
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useRepos } from "../store/repos";
@@ -14,7 +18,11 @@ const inputProps = {
 export function nameFromUrl(url: string): string {
   const u = url.trim().replace(/\/+$/, "").replace(/\.git$/, "");
   const seg = u.split(/[/:]/).pop() ?? "";
-  return seg;
+  let name = seg;
+  if (/^https?:\/\//i.test(u)) {
+    try { name = decodeURIComponent(seg); } catch { return ""; }
+  }
+  return !name || name === "." || name === ".." || /[/\\\x00-\x1f]/.test(name) ? "" : name;
 }
 
 /** Clone dialog opened from File ▸ Clone… (native menu). */
@@ -26,6 +34,8 @@ export function CloneModal() {
   const busy = useRepos((s) => s.busy);
   const [url, setUrl] = useState("");
   const [parent, setParent] = useState("");
+  const [provider, setProvider] = useState<CloneProvider>();
+  const [azureExpanded, setAzureExpanded] = useState(false);
 
   if (!cloneOpen) return null;
 
@@ -47,13 +57,23 @@ export function CloneModal() {
           autoFocus
           placeholder={t("clone.url")}
           value={url}
-          onChange={(e) => setUrl(e.target.value)}
+          onChange={(e) => { setUrl(e.target.value); setProvider(undefined); }}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && canClone) cloneRepo(url.trim(), target);
+            if (e.key === "Enter" && canClone) cloneRepo(url.trim(), target, provider);
             if (e.key === "Escape") setClone(false);
           }}
           {...inputProps}
         />
+        <HostedClonePicker provider="github" onSelect={(value) => { setUrl(value); setProvider("github"); }} />
+        <HostedClonePicker provider="gitlab" onSelect={(value) => { setUrl(value); setProvider("gitlab"); }} />
+        <BitbucketClonePicker onSelect={(value) => { setUrl(value); setProvider("bitbucket"); }} />
+        <details onToggle={(event) => setAzureExpanded(event.currentTarget.open)}>
+          <summary>{t("clone.azureDevOps")}</summary>
+          {azureExpanded && <AzureDevOpsPanel onSelect={(value) => {
+            setUrl(value);
+            setProvider("azureDevOps");
+          }} />}
+        </details>
         <div className="clone-dest">
           <button className="tbtn" onClick={pickParent}>
             {t("clone.choose")}
@@ -69,7 +89,7 @@ export function CloneModal() {
           <button
             className="tbtn tbtn--primary"
             disabled={!canClone}
-            onClick={() => cloneRepo(url.trim(), target)}
+            onClick={() => cloneRepo(url.trim(), target, provider)}
           >
             {busy ? "Cloning…" : "Clone"}
           </button>

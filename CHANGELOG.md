@@ -6,6 +6,17 @@ versions track the milestone roadmap in [`docs/SPEC.md`](docs/SPEC.md) §11.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-14
+
+### Added
+- Review Queue for open pull requests and issues across connected repositories.
+- AI-assisted commit drafting, composition, and recomposition with local and optional cloud providers.
+- Expanded forge integrations, agent session controls, and GitFlow workflows.
+
+### Changed
+- Desktop packages include Git and Git LFS.
+- Improved worktree navigation, submodule handling, and native editing commands.
+
 ## [0.4.0] - 2026-07-17
 
 ### Added

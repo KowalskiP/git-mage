@@ -1,19 +1,22 @@
-import { useEffect, useRef } from "react";
+import { RemoteMergePreview } from "./features/RemoteMergePreview";
+import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useRepos } from "./store/repos";
-import { onFsChange } from "./ipc/events";
+import { onFsChange, onFsError } from "./ipc/events";
 import * as api from "./ipc/commands";
 import { applyAppearance } from "./theme";
 import { Logo } from "./features/Logo";
 import { RepoSidebar } from "./features/repos/RepoSidebar";
 import { Explorer } from "./features/explorer/Explorer";
 import { CloneModal } from "./features/CloneModal";
+import { PullDiffModal } from "./features/forge/PullDiffModal";
 import { NewPrModal } from "./features/forge/NewPrModal";
 import { BlameView } from "./features/history/BlameView";
 import { FileHistoryView } from "./features/history/FileHistoryView";
 import { ProfilesPanel } from "./features/profiles/ProfilesPanel";
 import { RepoView } from "./features/RepoView";
+import { TerminalDock } from "./features/terminal/TerminalDock";
 import { AgentSessionView } from "./features/agents/AgentSessionView";
 import { CommandPalette } from "./features/palette/CommandPalette";
 import { ShortcutsPanel } from "./features/shortcuts/ShortcutsPanel";
@@ -23,6 +26,8 @@ import { TopProgress, Toaster } from "./features/Feedback";
 import { UpdateBanner } from "./features/UpdateBanner";
 import { eventBinding, effectiveBindings, KEYMAP_ACTIONS } from "./lib/keymap";
 import { useT } from "./i18n/useT";
+
+const textEditingChords = new Set(["mod+a", "mod+c", "mod+v", "mod+x", "mod+y", "mod+z", "mod+shift+z"]);
 
 export function App() {
   const t = useT();
@@ -36,6 +41,7 @@ export function App() {
   const setSessionStatus = useRepos((s) => s.setSessionStatus);
   const refreshStatus = useRepos((s) => s.refreshStatus);
   const loadGraph = useRepos((s) => s.loadGraph);
+  const toggleForge = useRepos((s) => s.toggleForge);
   const selected = useRepos((s) => s.selected);
   const openSessionId = useRepos((s) => s.openSessionId);
   const reposDrawerOpen = useRepos((s) => s.reposDrawerOpen);
@@ -51,9 +57,6 @@ export function App() {
     const dir = await open({ directory: true, multiple: false, title: t("menu.initTitle") });
     if (typeof dir === "string") await initRepo(dir);
   }
-
-  // Throttle fs-change-driven refreshes (SPEC NFR: refresh ≤100ms, but coalesce bursts).
-  const throttle = useRef<number | null>(null);
 
   useEffect(() => {
     loadRepos();
@@ -78,17 +81,39 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const unlisten = onFsChange((repoPath) => {
+    let pending: { path: string; timeout: number; metadataChanged: boolean } | undefined;
+    const unlisten = onFsChange((repoPath, metadataChanged) => {
       if (repoPath !== useRepos.getState().selected?.path) return;
-      if (throttle.current) return;
-      throttle.current = window.setTimeout(() => {
-        throttle.current = null;
+      if (pending?.path === repoPath) {
+        pending.metadataChanged ||= metadataChanged;
+        return;
+      }
+      if (pending) window.clearTimeout(pending.timeout);
+      const timeout = window.setTimeout(() => {
+        const reloadMetadata = pending?.metadataChanged;
+        pending = undefined;
+        if (repoPath !== useRepos.getState().selected?.path) return;
         refreshStatus();
         loadGraph();
+        if (reloadMetadata) {
+          const state = useRepos.getState();
+          state.loadBranches();
+          state.loadStashes();
+          state.loadTags();
+          state.loadWorktrees();
+        }
       }, 150);
+      pending = { path: repoPath, timeout, metadataChanged };
+    });
+    const unlistenError = onFsError((repoPath, message, restart) => {
+      if (repoPath === useRepos.getState().selected?.path) {
+        useRepos.setState(restart ? { error: message, watchFailure: message } : { error: message });
+      }
     });
     return () => {
-      unlisten.then((fn) => fn());
+      void unlisten.then((fn) => fn());
+      void unlistenError.then((fn) => fn());
+      if (pending) window.clearTimeout(pending.timeout);
     };
   }, [refreshStatus, loadGraph]);
 
@@ -96,11 +121,14 @@ export function App() {
   // physical key codes so non-Latin layouts (e.g. Cyrillic) still trigger.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       // Let the shortcut-capture field (data-capturing) record chords itself.
       const target = e.target as HTMLElement | null;
       if (target?.dataset?.capturing) return;
       const chord = eventBinding(e);
       if (!chord) return;
+      if (textEditingChords.has(chord) &&
+        target?.closest("input, textarea, [contenteditable]:not([contenteditable='false']), .cm-content")) return;
       const st = useRepos.getState();
       const eff = effectiveBindings(st.keymap);
       const action = KEYMAP_ACTIONS.find((a) => eff[a.id] && eff[a.id] === chord);
@@ -114,13 +142,13 @@ export function App() {
   }, []);
 
   // Suppress the webview's default right-click menu (its "Reload" item) on the
-  // app chrome, but keep it on text fields so cut/copy/paste stays available.
+  // app chrome, but keep it on text fields and terminals so Copy is available.
   // Custom in-app context menus call preventDefault + stopPropagation, so they
   // never reach this listener.
   useEffect(() => {
     const onCtx = (e: MouseEvent) => {
       const t = e.target as HTMLElement | null;
-      if (t?.closest("input, textarea, [contenteditable='true'], [contenteditable='']")) return;
+      if (t?.closest("input, textarea, [contenteditable='true'], [contenteditable=''], .xterm")) return;
       e.preventDefault();
     };
     document.addEventListener("contextmenu", onCtx);
@@ -131,6 +159,10 @@ export function App() {
   // with the item id; we dispatch to the matching action here.
   useEffect(() => {
     const un = listen<string>("menu", (e) => {
+      if (e.payload.startsWith("terminal_tab:")) {
+        window.dispatchEvent(new CustomEvent("gitmage:terminal-tab", { detail: e.payload.slice("terminal_tab:".length) }));
+        return;
+      }
       const st = useRepos.getState();
       switch (e.payload) {
         case "open_repo":
@@ -155,13 +187,16 @@ export function App() {
           window.dispatchEvent(new CustomEvent("gitmage:check-update"));
           break;
         case "open_editor":
-          if (st.selected) void api.openIn("editor", st.selected.path);
-          break;
+        case "open_zed":
         case "open_terminal":
-          if (st.selected) void api.openIn("terminal", st.selected.path);
-          break;
         case "open_finder":
-          if (st.selected) void api.openIn("finder", st.selected.path);
+          if (st.selected) {
+            const kinds = { open_editor: "editor", open_zed: "zed", open_terminal: "terminal", open_finder: "finder" } as const;
+            const path = st.selected.path;
+            void api.openIn(kinds[e.payload], path).catch((failure: unknown) => {
+              if (useRepos.getState().selected?.path === path) useRepos.setState({ error: String(failure) });
+            });
+          }
           break;
       }
     });
@@ -190,30 +225,36 @@ export function App() {
   return (
     <div className="app">
       <TopProgress />
-      {showDrawer && <RepoSidebar />}
-      {selected && <Explorer />}
-      <main className="main">
-        {openSessionId ? (
-          <AgentSessionView sessionId={openSessionId} />
-        ) : selected ? (
-          <RepoView />
-        ) : (
-          <div className="empty">
-            <Logo size={64} />
-            <h1>GitMage</h1>
-            <p>{t("app.tagline")}</p>
-            <button className="btn empty__cta" onClick={pickRepo}>
-              {t("app.openCta")}
-            </button>
-          </div>
-        )}
-      </main>
+      <div className="app__workspace">
+        {showDrawer && <RepoSidebar />}
+        {selected && <Explorer />}
+        <main className="main">
+          {openSessionId ? (
+            <AgentSessionView sessionId={openSessionId} />
+          ) : selected ? (
+            <RepoView />
+          ) : (
+            <div className="empty">
+              <Logo size={64} />
+              <h1>GitMage</h1>
+              <p>{t("app.tagline")}</p>
+              <button className="btn empty__cta" onClick={pickRepo}>
+                {t("app.openCta")}
+              </button>
+              <button className="link-btn" onClick={() => toggleForge(true)}>{t("forge.integrations")}</button>
+            </div>
+          )}
+          <TerminalDock />
+        </main>
+      </div>
       <CommandPalette />
       <ShortcutsPanel />
       <ForgePanel />
       <SettingsPanel />
       <CloneModal />
       <NewPrModal />
+      <PullDiffModal />
+      <RemoteMergePreview />
       <BlameView />
       <FileHistoryView />
       <ProfilesPanel />

@@ -1,9 +1,10 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::model::{Profile, RepoMeta};
 use crate::supervisor::AgentSession;
 
@@ -56,10 +57,31 @@ fn row_to_meta(r: &rusqlite::Row) -> rusqlite::Result<RepoMeta> {
 
 const COLS: &str = "id, path, name, alias, favorite, last_opened";
 
+fn registered_paths(conn: &Connection) -> AppResult<HashMap<PathBuf, String>> {
+    let mut statement = conn.prepare("SELECT path FROM repos ORDER BY id")?;
+    let paths = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let mut aliases = HashMap::new();
+    for path in paths {
+        let path = path?;
+        if let Ok(canonical) = std::fs::canonicalize(&path) {
+            aliases.entry(canonical).or_insert(path);
+        }
+    }
+    Ok(aliases)
+}
+
 impl Db {
     pub fn open(path: &Path) -> AppResult<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Synchronize committed settings and profile updates before returning.
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        #[cfg(target_os = "macos")]
+        {
+            // Flush through the device's write cache for commits and checkpoints.
+            conn.pragma_update(None, "fullfsync", true)?;
+            conn.pragma_update(None, "checkpoint_fullfsync", true)?;
+        }
         conn.execute_batch(SCHEMA)?;
         Ok(Db(Mutex::new(conn)))
     }
@@ -75,18 +97,31 @@ impl Db {
 
     pub fn add_or_touch(&self, path: &str, name: &str) -> AppResult<RepoMeta> {
         let conn = self.0.lock().unwrap();
+        let exact_exists = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM repos WHERE path = ?1)",
+            [path],
+            |row| row.get::<_, bool>(0),
+        )?;
+        let aliases = if exact_exists { None } else { Some(registered_paths(&conn)?) };
+        let preferred = aliases.as_ref().and_then(|aliases| {
+            std::fs::canonicalize(path).ok().and_then(|canonical| aliases.get(&canonical))
+        }).map_or(path, String::as_str);
         conn.execute(
             "INSERT INTO repos (path, name, last_opened)
              VALUES (?1, ?2, strftime('%s','now'))
              ON CONFLICT(path) DO UPDATE SET last_opened = strftime('%s','now')",
-            params![path, name],
+            params![preferred, name],
         )?;
         let meta = conn.query_row(
             &format!("SELECT {COLS} FROM repos WHERE path = ?1"),
-            params![path],
+            params![preferred],
             row_to_meta,
         )?;
         Ok(meta)
+    }
+
+    pub fn registered_paths(&self) -> AppResult<HashMap<PathBuf, String>> {
+        registered_paths(&self.0.lock().unwrap())
     }
 
     pub fn remove(&self, id: i64) -> AppResult<()> {
@@ -107,10 +142,22 @@ impl Db {
 
     pub fn get_setting(&self, key: &str) -> AppResult<Option<String>> {
         let conn = self.0.lock().unwrap();
-        let v = conn
+        Ok(conn
             .query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0))
-            .ok();
-        Ok(v)
+            .optional()?)
+    }
+
+    /// Optional startup preferences must not prevent opening the database.
+    pub fn startup_setting(&self, key: &str) -> AppResult<Option<String>> {
+        match self.get_setting(key) {
+            Err(AppError::Db(
+                rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::FromSqlConversionFailure(..) | rusqlite::Error::Utf8Error(..),
+            )) => {
+                eprintln!("Ignoring unreadable startup preference '{key}'");
+                Ok(None)
+            }
+            result => result,
+        }
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> AppResult<()> {
@@ -139,11 +186,22 @@ impl Db {
                 ssh_key_path: r.get(6)?,
             })
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut profiles = Vec::new();
+        for row in rows {
+            match row {
+                Ok(profile) if !profile.name.trim().is_empty() => profiles.push(profile),
+                Ok(_) | Err(rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::FromSqlConversionFailure(..) | rusqlite::Error::Utf8Error(..)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(profiles)
     }
 
     /// Insert (id == 0) or update a profile; returns it with its row id.
     pub fn save_profile(&self, p: &Profile) -> AppResult<Profile> {
+        if p.name.trim().is_empty() {
+            return Err(AppError::Msg("Enter a profile name".into()));
+        }
         let conn = self.0.lock().unwrap();
         let id = if p.id == 0 {
             conn.execute(
@@ -230,6 +288,30 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn opening_the_same_checkout_through_a_symlink_keeps_its_registration() {
+        let fixture = tempfile::tempdir().unwrap();
+        let checkout = fixture.path().join("checkout");
+        let alias = fixture.path().join("shortcut");
+        std::fs::create_dir(&checkout).unwrap();
+        std::os::unix::fs::symlink(&checkout, &alias).unwrap();
+        let db = Db::open(&fixture.path().join("repos.sqlite")).unwrap();
+        let saved = db.add_or_touch(alias.to_str().unwrap(), "shortcut").unwrap();
+        db.set_favorite(saved.id, true).unwrap();
+        db.0.lock().unwrap().execute(
+            "UPDATE repos SET alias = 'Review checkout' WHERE id = ?1", [saved.id],
+        ).unwrap();
+
+        let reopened = db.add_or_touch(checkout.to_str().unwrap(), "checkout").unwrap();
+        assert_eq!(reopened.id, saved.id);
+        assert_eq!(reopened.path, saved.path);
+        assert_eq!(reopened.alias.as_deref(), Some("Review checkout"));
+        assert!(reopened.favorite);
+        assert_eq!(db.list().unwrap().len(), 1);
+        assert_eq!(db.registered_paths().unwrap()[&checkout.canonicalize().unwrap()], saved.path);
+    }
+
+    #[test]
     fn agent_session_round_trip_and_ordering() {
         let dir = std::env::temp_dir().join(format!("gitmage-db-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -253,6 +335,87 @@ mod tests {
         assert_eq!(list[0].id, "s2");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keeps_valid_profiles_available_when_legacy_rows_have_no_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("profiles.sqlite");
+        let legacy = Connection::open(&file).unwrap();
+        legacy.execute_batch("
+            CREATE TABLE profiles (
+                id INTEGER PRIMARY KEY,
+                name TEXT,
+                user_name TEXT NOT NULL DEFAULT '',
+                user_email TEXT NOT NULL DEFAULT '',
+                signing_key TEXT NOT NULL DEFAULT '',
+                signing_format TEXT NOT NULL DEFAULT '',
+                ssh_key_path TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO profiles (name) VALUES (NULL), ('   '), (CAST(x'FF' AS TEXT)), ('Work');
+        ").unwrap();
+        drop(legacy);
+
+        let db = Db::open(&file).unwrap();
+        let profiles = db.profiles().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "Work");
+        assert!(db.save_profile(&Profile::default()).is_err());
+        let count: i64 = db.0.lock().unwrap()
+            .query_row("SELECT count(*) FROM profiles", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn missing_settings_and_invalid_settings_are_distinct() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("settings.sqlite");
+        let db = Db::open(&file).unwrap();
+        assert_eq!(db.get_setting("sample").unwrap(), None);
+        db.0.lock().unwrap().execute("INSERT INTO settings (key, value) VALUES ('sample', x'FF')", []).unwrap();
+        assert!(db.get_setting("sample").is_err());
+        assert_eq!(db.startup_setting("sample").unwrap(), None);
+        db.0.lock().unwrap().execute("INSERT INTO settings (key, value) VALUES ('invalid-text', CAST(x'FF' AS TEXT))", []).unwrap();
+        assert_eq!(db.startup_setting("invalid-text").unwrap(), None);
+        db.set_setting("sample", "saved").unwrap();
+        assert_eq!(db.startup_setting("sample").unwrap().as_deref(), Some("saved"));
+        drop(db);
+        assert_eq!(Db::open(&file).unwrap().get_setting("sample").unwrap().as_deref(), Some("saved"));
+    }
+
+    #[test]
+    fn settings_survive_process_exit_during_a_write() {
+        const FIXTURE: &str = "GITMAGE_SETTINGS_EXIT_FIXTURE";
+        if let Some(path) = std::env::var_os(FIXTURE) {
+            let db = Db::open(Path::new(&path)).unwrap();
+            db.set_setting("appearance", "updated").unwrap();
+            let conn = db.0.lock().unwrap();
+            conn.execute_batch("
+                BEGIN IMMEDIATE;
+                UPDATE settings SET value = 'interrupted' WHERE key = 'appearance';
+                DELETE FROM settings WHERE key = 'locale';
+            ").unwrap();
+            // Skip Rust destructors and SQLite's normal shutdown.
+            std::process::exit(0);
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.sqlite");
+        {
+            let db = Db::open(&path).unwrap();
+            db.set_setting("appearance", "original").unwrap();
+            db.set_setting("locale", "ru").unwrap();
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "db::tests::settings_survive_process_exit_during_a_write"])
+            .env(FIXTURE, &path)
+            .status().unwrap();
+        assert!(status.success());
+        assert!(path.with_extension("sqlite-wal").exists(), "child must leave its WAL behind");
+
+        let recovered = Db::open(&path).unwrap();
+        assert_eq!(recovered.get_setting("appearance").unwrap().as_deref(), Some("updated"));
+        assert_eq!(recovered.get_setting("locale").unwrap().as_deref(), Some("ru"));
     }
 
     #[test]

@@ -1,7 +1,6 @@
 //! Stash operations (SPEC §6.4): save / list / apply / pop / drop.
 
-use std::process::Command;
-use crate::git::cmd::HideConsole;
+use crate::git::cmd::repo_git_command;
 
 use crate::error::{AppError, AppResult};
 use crate::model::StashEntry;
@@ -9,8 +8,7 @@ use crate::model::StashEntry;
 const US: char = '\u{1f}';
 
 fn run(path: &str, args: &[&str]) -> AppResult<()> {
-    let out = Command::new("git").hide_console()
-        .current_dir(path)
+    let out = repo_git_command(path)
         .args(args)
         .output()
         .map_err(|e| AppError::Git(format!("git: {e}")))?;
@@ -25,8 +23,7 @@ fn run(path: &str, args: &[&str]) -> AppResult<()> {
 }
 
 pub fn stash_list(path: &str) -> AppResult<Vec<StashEntry>> {
-    let out = Command::new("git").hide_console()
-        .current_dir(path)
+    let out = repo_git_command(path)
         .args(["stash", "list", &format!("--format=%gd{US}%s")])
         .output()
         .map_err(|e| AppError::Git(format!("git: {e}")))?;
@@ -49,7 +46,9 @@ pub fn stash_list(path: &str) -> AppResult<Vec<StashEntry>> {
 }
 
 pub fn stash_save(path: &str, message: Option<&str>, untracked: bool) -> AppResult<()> {
-    let mut args = vec!["stash", "push"];
+    // Saving a stash belongs to the superproject. Keep checked-out submodule
+    // commits in place even when recursive operations are enabled.
+    let mut args = vec!["-c", "submodule.recurse=false", "stash", "push"];
     if untracked {
         args.push("-u");
     }
@@ -79,8 +78,7 @@ mod tests {
     use std::path::Path;
 
     fn git(dir: &Path, args: &[&str]) {
-        let ok = Command::new("git").hide_console()
-            .current_dir(dir)
+        let ok = repo_git_command(dir)
             .args(args)
             .output()
             .unwrap()
@@ -111,11 +109,11 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert!(list[0].message.contains("test stash"), "msg: {}", list[0].message);
         // Stashing restored the committed content.
-        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(crate::git::read_test_text(dir.join("a.txt")), "one\n");
 
         // Pop brings the change back and empties the stash list.
         stash_pop(p, &list[0].id).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "two\n");
+        assert_eq!(crate::git::read_test_text(dir.join("a.txt")), "two\n");
         assert!(stash_list(p).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);

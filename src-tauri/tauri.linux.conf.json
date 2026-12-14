@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "linux": {
+      "deb": {
+        "depends": ["libcurl4 | libcurl4t64", "libexpat1", "zlib1g", "ca-certificates", "openssh-client"]
+      }
+    }
+  }
+}

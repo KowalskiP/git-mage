@@ -1,4 +1,4 @@
-import { type ReactElement, useMemo, useState } from "react";
+import { type MouseEvent, type ReactElement, useMemo, useState } from "react";
 import type { FileEntry } from "../types/git";
 
 const code = (status: string) => (status === "??" ? "U" : status[0]);
@@ -12,6 +12,9 @@ interface Props {
   onSelect: (path: string) => void;
   action?: RowAction;
   onAction?: (path: string) => void;
+  marked?: ReadonlySet<string>;
+  onMark?: (path: string) => void;
+  onFileMenu?: (event: MouseEvent, path: string) => void;
 }
 
 function Row({
@@ -22,6 +25,9 @@ function Row({
   onSelect,
   action,
   onAction,
+  marked,
+  onMark,
+  onFileMenu,
 }: {
   file: FileEntry;
   label: string;
@@ -30,13 +36,24 @@ function Row({
   onSelect: (p: string) => void;
   action?: RowAction;
   onAction?: (p: string) => void;
+  marked?: ReadonlySet<string>;
+  onMark?: (path: string) => void;
+  onFileMenu?: (event: MouseEvent, path: string) => void;
 }) {
   return (
     <li
-      className={"file-row file-row--btn" + (file.path === selected ? " file-row--active" : "")}
+      className={"file-row file-row--btn" + (file.path === selected ? " file-row--active" : "")
+        + (marked?.has(file.path) ? " file-row--marked" : "")}
       style={pad ? { paddingLeft: pad } : undefined}
-      onClick={() => onSelect(file.path)}
-      title={file.path}
+      onClick={(event) => {
+        if (onMark && (event.metaKey || event.ctrlKey)) {
+          onMark(file.path);
+        } else {
+          onSelect(file.path);
+        }
+      }}
+      onContextMenu={onFileMenu ? (event) => onFileMenu(event, file.path) : undefined}
+      title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}
     >
       <span className={"fstat fstat-" + code(file.status)}>{code(file.status)}</span>
       <span className="file-row__path">{label}</span>
@@ -56,7 +73,7 @@ function Row({
   );
 }
 
-export function FileTree({ files, mode, selected, onSelect, action, onAction }: Props) {
+export function FileTree({ files, mode, ...row }: Props) {
   if (files.length === 0) return <div className="filetree-empty">No files</div>;
   if (mode === "path") {
     return (
@@ -65,24 +82,15 @@ export function FileTree({ files, mode, selected, onSelect, action, onAction }: 
           <Row
             key={f.path}
             file={f}
-            label={f.path}
-            selected={selected}
-            onSelect={onSelect}
-            action={action}
-            onAction={onAction}
+            label={f.oldPath ? `${f.oldPath} → ${f.path}` : f.path}
+            {...row}
           />
         ))}
       </ul>
     );
   }
   return (
-    <TreeView
-      files={files}
-      selected={selected}
-      onSelect={onSelect}
-      action={action}
-      onAction={onAction}
-    />
+    <TreeView files={files} {...row} />
   );
 }
 
@@ -120,7 +128,7 @@ function buildTree(files: FileEntry[]): TNode[] {
   return root.children;
 }
 
-function TreeView({ files, selected, onSelect, action, onAction }: Omit<Props, "mode">) {
+function TreeView({ files, ...row }: Omit<Props, "mode">) {
   const tree = useMemo(() => buildTree(files), [files]);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
 
@@ -141,10 +149,7 @@ function TreeView({ files, selected, onSelect, action, onAction }: Omit<Props, "
             file={n.file}
             label={n.name}
             pad={pad}
-            selected={selected}
-            onSelect={onSelect}
-            action={action}
-            onAction={onAction}
+            {...row}
           />,
         ];
       }

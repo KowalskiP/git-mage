@@ -64,6 +64,7 @@ export const LIGHT: Record<ThemeVar, string> = {
 };
 
 export interface Appearance {
+  worktreeTabs: boolean;
   mode: ThemeMode;
   custom: Partial<Record<ThemeVar, string>>;
   scale: number;
@@ -71,6 +72,7 @@ export interface Appearance {
 }
 
 export const DEFAULT_APPEARANCE: Appearance = {
+  worktreeTabs: true,
   mode: "system",
   custom: {},
   scale: 1,

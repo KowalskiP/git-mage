@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { MergeView, unifiedMergeView } from "@codemirror/merge";
-import { EditorView, lineNumbers } from "@codemirror/view";
+import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { EditorState } from "@codemirror/state";
+import { selectAll } from "@codemirror/commands";
+import { search, searchKeymap } from "@codemirror/search";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { diffSides } from "../ipc/commands";
 import { useRepos } from "../store/repos";
@@ -12,6 +14,7 @@ interface Props {
   repoPath: string;
   sha: string;
   file: string;
+  oldPath?: string;
   onClose: () => void;
 }
 
@@ -21,6 +24,9 @@ type Mode = "split" | "inline";
 const readOnly = [
   EditorView.editable.of(false),
   EditorState.readOnly.of(true),
+  EditorView.contentAttributes.of({ tabindex: "0" }),
+  search({ top: true }),
+  keymap.of([{ key: "Mod-a", run: selectAll }, ...searchKeymap]),
   lineNumbers(),
   EditorView.lineWrapping,
   oneDark,
@@ -29,10 +35,11 @@ const readOnly = [
 
 const collapse = { margin: 3, minSize: 4 };
 
-export function DiffView({ repoPath, sha, file, onClose }: Props) {
+export function DiffView({ repoPath, sha, file, oldPath, onClose }: Props) {
   const t = useT();
   const setBlameView = useRepos((s) => s.setBlameView);
   const setHistoryView = useRepos((s) => s.setHistoryView);
+  const workingStatus = useRepos((s) => sha === WIP_SHA ? s.status : null);
   // Blame/history at this commit; "" (working tree) for the WIP node.
   const rev = sha === WIP_SHA ? "" : sha;
   const hostRef = useRef<HTMLDivElement>(null);
@@ -41,12 +48,12 @@ export function DiffView({ repoPath, sha, file, onClose }: Props) {
   const [mode, setMode] = useState<Mode>("split");
   const [err, setErr] = useState("");
 
-  // Fetch the two sides whenever the target file changes.
+  // Reload mutable diffs after the repository watcher refreshes status.
   useEffect(() => {
     let alive = true;
     setState("loading");
     setData(null);
-    diffSides(repoPath, sha, file)
+    diffSides(repoPath, sha, file, oldPath)
       .then((d) => {
         if (!alive) return;
         if (d.binary) setState("binary");
@@ -64,7 +71,7 @@ export function DiffView({ repoPath, sha, file, onClose }: Props) {
     return () => {
       alive = false;
     };
-  }, [repoPath, sha, file]);
+  }, [repoPath, sha, file, oldPath, workingStatus]);
 
   // (Re)build the CodeMirror view when the data or the mode changes.
   useEffect(() => {
@@ -73,7 +80,7 @@ export function DiffView({ repoPath, sha, file, onClose }: Props) {
     host.innerHTML = "";
     let cm: { destroy(): void };
     if (mode === "split") {
-      cm = new MergeView({
+      const merge = new MergeView({
         a: { doc: data.oldText, extensions: readOnly },
         b: { doc: data.newText, extensions: readOnly },
         parent: host,
@@ -81,8 +88,10 @@ export function DiffView({ repoPath, sha, file, onClose }: Props) {
         highlightChanges: true,
         collapseUnchanged: collapse,
       });
+      cm = merge;
+      merge.b.focus();
     } else {
-      cm = new EditorView({
+      const editor = new EditorView({
         doc: data.newText,
         parent: host,
         extensions: [
@@ -95,6 +104,8 @@ export function DiffView({ repoPath, sha, file, onClose }: Props) {
           }),
         ],
       });
+      cm = editor;
+      editor.focus();
     }
     return () => cm.destroy();
   }, [state, data, mode]);

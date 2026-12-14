@@ -1,3 +1,7 @@
+import { agentStatusOptions, type AgentStatusOption } from "../lib/agentStatus";
+import { rebasePlan } from "../features/forge/pullStack";
+import { ask, message, open } from "@tauri-apps/plugin-dialog";
+import { translate } from "../i18n/dict";
 import { create } from "zustand";
 import type {
   AgentInfo,
@@ -5,6 +9,7 @@ import type {
   ForgeInfo,
   ForgeIssue,
   ForgePull,
+  PullRepository,
   GitflowConfig,
   BranchList,
   GraphRow,
@@ -37,6 +42,7 @@ const GRAPH_PAGE = 2000;
 
 const KEYMAP_SETTING = "keymap.overrides";
 const LANG_SETTING = "locale";
+const DEFAULT_AGENT_SETTING = "agent.default";
 
 interface ReposState {
   repos: RepoMeta[];
@@ -79,21 +85,36 @@ interface ReposState {
   forge: ForgeInfo | null;
   pulls: ForgePull[];
   issues: ForgeIssue[];
-  forgeLoading: boolean;
+  forgeLists: Record<ForgeList, ForgeListStatus>;
   showForge: boolean;
   agents: AgentInfo[];
+  defaultAgent: string;
+  agentStatusOptions: Partial<Record<AgentStatusOption, boolean>>;
+  agentStatusPending: boolean;
+  agentStatusError: string;
+  loadAgentStatusOptions: () => Promise<void>;
+  saveAgentStatusOption: (id: AgentStatusOption, enabled: boolean) => Promise<void>;
   sessions: AgentSession[];
+  agentSessionView: { query: string; sort: "recent" | "branch"; filter: "all" | "active" | "exited" };
+  setAgentSessionView: (change: Partial<ReposState["agentSessionView"]>) => void;
   openSessionId: string | null;
   busy: string | null;
   loading: boolean;
   error: string | null;
+  watchFailure: string | null;
+  retryWatch: () => Promise<void>;
+  remoteFailure: { path: string; message: string; pushing?: boolean } | null;
   info: string | null;
   showTerminal: boolean;
   reposDrawerOpen: boolean;
   cloneOpen: boolean;
   prOpen: boolean;
-  blameView: { file: string; rev: string } | null;
-  historyView: { file: string; rev: string } | null;
+  prTarget: string | null;
+  remoteMergePreview: { path: string; remote: string; into: string; teamTarget?: string } | null;
+  pullDiff: { path: string; number: number; title: string } | null;
+  pullGraphSelection: { base: string; head: string } | null;
+  blameView: { file: string; rev: string; oldPath?: string } | null;
+  historyView: { file: string; rev: string; oldPath?: string } | null;
   profilesOpen: boolean;
   profiles: Profile[];
   /** repo path → profile id last applied there (auto-applied on open). */
@@ -101,6 +122,7 @@ interface ReposState {
   paletteOpen: boolean;
   shortcutsOpen: boolean;
   settingsOpen: boolean;
+  settingsSection: "externalTools" | undefined;
   /** id → chord overrides for the keymap (empty chord = unbound). */
   keymap: Record<string, string>;
   lang: Lang;
@@ -109,21 +131,22 @@ interface ReposState {
   toggleTerminal: () => void;
   toggleReposDrawer: (open?: boolean) => void;
   setClone: (open: boolean) => void;
-  setBlameView: (t: { file: string; rev: string } | null) => void;
-  setHistoryView: (t: { file: string; rev: string } | null) => void;
-  cloneRepo: (url: string, dir: string) => Promise<void>;
+  setBlameView: (t: { file: string; rev: string; oldPath?: string } | null) => void;
+  setHistoryView: (t: { file: string; rev: string; oldPath?: string } | null) => void;
+  cloneRepo: (url: string, dir: string, provider?: api.CloneProvider) => Promise<void>;
   initRepo: (dir: string) => Promise<void>;
   setProfilesOpen: (open: boolean) => void;
   loadProfiles: () => Promise<void>;
   saveProfile: (p: Profile) => Promise<void>;
   deleteProfile: (id: number) => Promise<void>;
   applyProfile: (p: Profile, global?: boolean) => Promise<void>;
-  undo: () => Promise<void>;
+  dropHead: (sha: string) => Promise<void>;
+  undo: (direction?: "undo" | "redo") => Promise<void>;
   setInfo: (msg: string | null) => void;
   dismissInfo: () => void;
   setPalette: (open: boolean) => void;
   setShortcuts: (open: boolean) => void;
-  setSettings: (open: boolean) => void;
+  setSettings: (open: boolean, section?: "externalTools") => void;
   dismissError: () => void;
   loadKeymap: () => Promise<void>;
   setBinding: (id: string, binding: string) => Promise<void>;
@@ -138,6 +161,7 @@ interface ReposState {
   resetTheme: () => void;
   setUiScale: (scale: number) => void;
   setIconTheme: (t: IconTheme) => void;
+  setWorktreeTabs: (visible: boolean) => void;
   loadRepos: () => Promise<void>;
   openRepo: (path: string) => Promise<void>;
   select: (repo: RepoMeta) => Promise<void>;
@@ -165,32 +189,36 @@ interface ReposState {
   addRemote: (name: string, url: string) => Promise<void>;
   removeRemote: (name: string) => Promise<void>;
   renameRemote: (oldName: string, newName: string) => Promise<void>;
-  setRemoteUrl: (name: string, url: string) => Promise<void>;
-  checkout: (refname: string) => Promise<void>;
+  setRemoteUrl: (name: string, url: string, expected?: string, push?: boolean) => Promise<void>;
+  checkoutPull: (path: string, repository: string, number: number, sha: string, branch: string) => Promise<boolean>;
+  checkout: (refname: string, remoteBranch?: string) => Promise<void>;
   createBranch: (name: string, checkout: boolean) => Promise<void>;
-  fetch: () => Promise<void>;
+  applyPatch: (message?: string) => Promise<void>;
+  fetch: (remote?: string) => Promise<void>;
   pull: () => Promise<void>;
   push: () => Promise<void>;
-  merge: (refname: string) => Promise<void>;
+  merge: (refname: string, fastForward?: boolean) => Promise<void>;
   mergeBranches: (from: string, into: string) => Promise<void>;
   rebaseBranchOnto: (branch: string, onto: string) => Promise<void>;
   resetBranchTo: (branch: string, sha: string, mode: string) => Promise<void>;
   cherryPickOnto: (branch: string, sha: string) => Promise<void>;
-  createBranchAt: (name: string, at: string, checkout: boolean) => Promise<void>;
+  createBranchAt: (name: string, at: string, checkout: boolean) => Promise<boolean>;
   branchDelete: (name: string, force: boolean) => Promise<void>;
-  deleteRemoteBranch: (remote: string, branch: string) => Promise<void>;
+  deleteRemoteBranch: (remote: string, branch: string, localOnly: boolean) => Promise<void>;
   branchRename: (oldName: string, newName: string) => Promise<void>;
   loadTags: () => Promise<void>;
   tagCreate: (name: string, at: string) => Promise<void>;
   tagDelete: (name: string) => Promise<void>;
   loadAgents: () => Promise<void>;
+  setDefaultAgent: (id: string) => Promise<void>;
   loadSessions: () => Promise<void>;
-  newSession: (agentId: string, branch: string) => Promise<void>;
+  startAgentInWorktree: (path: string, agentId: string) => Promise<boolean>;
+  newSession: (agentId: string, branch: string, base?: string, prompt?: string) => Promise<boolean>;
   killSession: (id: string) => Promise<void>;
   openSession: (id: string | null) => void;
   setSessionStatus: (id: string, status: string) => void;
   loadWorktrees: () => Promise<void>;
-  addWorktree: (name: string, create: boolean) => Promise<void>;
+  addWorktree: (name: string, create: boolean, base?: string) => Promise<void>;
   removeWorktree: (wtPath: string, force: boolean, deleteBranch?: string) => Promise<void>;
   loadSubmodules: () => Promise<void>;
   updateSubmodule: (sub: string | null, init: boolean) => Promise<void>;
@@ -202,32 +230,37 @@ interface ReposState {
   loadSigning: () => Promise<void>;
   saveSigning: (sign: boolean, format: string, key: string) => Promise<void>;
   loadGitflow: () => Promise<void>;
+  gitflowSetUpdateSubmodules: (enabled: boolean) => Promise<void>;
   gitflowInit: () => Promise<void>;
   gitflowStart: (kind: string, name: string) => Promise<void>;
-  gitflowFinish: (kind: string, name: string) => Promise<void>;
+  gitflowFinish: (kind: string, name: string, rebase?: boolean) => Promise<void>;
   toggleForge: (open?: boolean) => void;
   loadForge: () => Promise<void>;
-  setForgeToken: (token: string) => Promise<void>;
+  setForgeToken: (token: string, enterpriseHost?: string) => Promise<boolean>;
   clearForgeToken: () => Promise<void>;
   loadPulls: () => Promise<void>;
   loadIssues: () => Promise<void>;
-  setPrOpen: (open: boolean) => void;
-  createPull: (title: string, body: string, source: string, target: string) => Promise<void>;
+  setPrOpen: (open: boolean, target?: string) => void;
+  rebasePullStack: (path: string, number: number, reveal?: boolean) => Promise<boolean | null>;
+  setRemoteMergePreview: (request: ReposState["remoteMergePreview"]) => void;
+  viewPullDiff: (pull: Pick<ForgePull, "number" | "title"> | null) => void;
+  createPull: (title: string, body: string, source: string, target: string, expectedRepository?: PullRepository) => Promise<void>;
   loadStashes: () => Promise<void>;
   stashSave: (message: string | null, untracked: boolean) => Promise<void>;
   stashApply: (id: string) => Promise<void>;
   stashPop: (id: string) => Promise<void>;
   stashDrop: (id: string) => Promise<void>;
   resolveConflict: (file: string, ours: boolean) => Promise<void>;
-  saveResolution: (file: string, content: string) => Promise<void>;
-  openDifftool: (file: string) => Promise<void>;
+  markConflictResolved: (file: string) => Promise<void>;
+  saveResolution: (file: string, content: string, expected?: string) => Promise<boolean>;
+  openDifftool: (file: string, staged?: boolean) => Promise<void>;
   openMergetool: (file: string) => Promise<void>;
   mergeContinue: () => Promise<void>;
   mergeAbort: () => Promise<void>;
-  cherryPick: (sha: string) => Promise<void>;
-  revert: (sha: string) => Promise<void>;
+  cherryPick: (sha: string, noCommit?: boolean) => Promise<void>;
+  revert: (sha: string, noCommit?: boolean) => Promise<void>;
   reset: (target: string, mode: string) => Promise<void>;
-  sequencerContinue: () => Promise<void>;
+  sequencerContinue: (stageSubmodules?: string[]) => Promise<void>;
   sequencerAbort: () => Promise<void>;
   rebase: (onto: string) => Promise<void>;
   rebaseContinue: () => Promise<void>;
@@ -250,8 +283,34 @@ function saveAppearance(
   api.setSetting(APPEARANCE_SETTING, JSON.stringify(next)).catch(() => {});
 }
 
+async function performHeadDrop(path: string, action: "drop" | "undo" | "redo", sha?: string) {
+  let result = await api.headDrop(path, action, sha);
+  if (result.kind === "needsStash") {
+    const lang = useRepos.getState().lang;
+    const confirmed = await ask(translate(lang, "headDrop.stash"), {
+      title: translate(lang, "headDrop.title"),
+      kind: "warning",
+    });
+    if (!confirmed || useRepos.getState().selected?.path !== path) return;
+    result = await api.headDrop(path, action, result.head, result.reference, result.target);
+  }
+  if (result.kind === "unavailable" && action !== "drop") return api[action](path);
+  if (result.kind === "done") return result.message;
+}
+
 /** Cleared per-repo slice shared by select() and closeRepo(). */
+type ForgeList = "pulls" | "issues";
+type ForgeListStatus = { loading: boolean; loaded: boolean; error: string | null };
+const idleForgeList: ForgeListStatus = { loading: false, loaded: false, error: null };
+const emptyForgeLists = { pulls: idleForgeList, issues: idleForgeList };
+
 const EMPTY_REPO_STATE = {
+  watchFailure: null,
+  remoteFailure: null,
+  remoteMergePreview: null,
+  blameView: null,
+  historyView: null,
+  graphLoading: false,
   status: null,
   graph: [],
   graphAtEnd: false,
@@ -270,9 +329,164 @@ const EMPTY_REPO_STATE = {
   signing: null,
   gitflow: null,
   forge: null,
+  forgeLists: emptyForgeLists,
   pulls: [],
   issues: [],
+  prOpen: false,
+  prTarget: null,
+  pullDiff: null,
+  pullGraphSelection: null,
 };
+
+let repoSelection = 0;
+let profileLoad: Promise<void> | null = null;
+let openRepoRequest = 0;
+let worktreeRequest = 0;
+let graphRequest = 0;
+let statusRequest = 0;
+let sessionRequest = 0;
+let forgeDetectionRequest = 0;
+const forgeRequests = new Map<ForgeList, { selection: number; repo: RepoMeta; done: Promise<void> }>();
+
+const changeLists = ["staged", "unstaged", "untracked", "conflicted"] as const;
+
+/** Ignore repository reads that finish after the user switches worktrees. */
+async function loadSelectedRepo(read: (path: string) => Promise<Partial<ReposState>>) {
+  const { selected } = useRepos.getState();
+  if (!selected) return;
+  const selection = repoSelection;
+  const isCurrent = () => selection === repoSelection && useRepos.getState().selected === selected;
+  try {
+    const result = await read(selected.path);
+    if (isCurrent()) useRepos.setState(result);
+  } catch (e) {
+    if (isCurrent()) useRepos.setState({ error: String(e) });
+  }
+}
+
+function loadForgeList(kind: ForgeList, read: (path: string) => Promise<Partial<ReposState>>): Promise<void> {
+  const { selected } = useRepos.getState();
+  if (!selected) return Promise.resolve();
+  const pending = forgeRequests.get(kind);
+  if (pending?.selection === repoSelection && pending.repo === selected) return pending.done;
+  const request = { selection: repoSelection, repo: selected, done: Promise.resolve() };
+  forgeRequests.set(kind, request);
+  const isCurrent = () => request.selection === repoSelection &&
+    useRepos.getState().selected === selected && forgeRequests.get(kind) === request;
+  request.done = (async () => {
+    useRepos.setState((state) => ({
+      forgeLists: { ...state.forgeLists, [kind]: { ...state.forgeLists[kind], loading: true, error: null } },
+    }));
+    try {
+      const result = await read(selected.path);
+      if (isCurrent()) useRepos.setState((state) => ({
+        ...result,
+        forgeLists: { ...state.forgeLists, [kind]: { loading: false, loaded: true, error: null } },
+      }));
+    } catch (e) {
+      if (isCurrent()) useRepos.setState((state) => ({
+        forgeLists: { ...state.forgeLists, [kind]: { ...state.forgeLists[kind], loading: false, error: String(e) } },
+      }));
+    } finally {
+      if (forgeRequests.get(kind) === request) forgeRequests.delete(kind);
+    }
+  })();
+  return request.done;
+}
+
+async function updateResolvedFile(path: string, file: string, affected: api.FileStatus | null | undefined) {
+  const state = useRepos.getState();
+  if (state.selected?.path !== path) return;
+  const previous = state.status;
+  if (!previous || !affected) {
+    await Promise.all([state.refreshStatus(), state.loadGraph()]);
+    return;
+  }
+
+  // An older full refresh must not restore the conflict after this result.
+  ++statusRequest;
+  const status = { ...previous };
+  for (const list of changeLists) {
+    status[list] = previous[list].filter((entry) => entry.path !== file).concat(affected[list]);
+  }
+  useRepos.setState({ status });
+  if (status.sequencer && status.conflicted.length > 0) await state.refreshStatus();
+  const dirty = changeLists.some((list) => status[list].length > 0);
+  if (state.graph.some((row) => row.wip) !== dirty) await state.loadGraph();
+}
+
+async function resolveFile(file: string, operation: (path: string) => Promise<api.FileStatus | null>) {
+  const { selected, busy } = useRepos.getState();
+  if (!selected || busy) return false;
+  useRepos.setState({ busy: `Resolving ${file}…`, error: null });
+  try {
+    const affected = await operation(selected.path);
+    await updateResolvedFile(selected.path, file, affected);
+    return true;
+  } catch (failure) {
+    useRepos.setState({ error: String(failure) });
+    if (useRepos.getState().selected?.path === selected.path) {
+      await useRepos.getState().refreshStatus();
+    }
+    return false;
+  } finally {
+    useRepos.setState({ busy: null });
+  }
+}
+
+async function checkoutWithSubmoduleConfirmation(
+  path: string, run: (confirmed?: api.CheckoutSubmoduleChange[], stageSubmodules?: boolean) => Promise<api.CheckoutSubmoduleChange[]>,
+) {
+  const selection = repoSelection;
+  const isCurrent = () => selection === repoSelection && useRepos.getState().selected?.path === path;
+  let changes = await run();
+  while (changes?.length && isCurrent()) {
+    const { lang } = useRepos.getState();
+    const paths = changes.map(({ path, current, target }) =>
+      `${path}: ${current.slice(0, 7)} → ${target?.slice(0, 7) ?? "—"}`
+    ).join("\n");
+    const warning = `${translate(lang, "submodule.checkoutWarning")}\n\n${paths}`;
+    const options = {
+      title: translate(lang, "submodule.checkoutTitle"),
+      kind: "warning" as const,
+    };
+    let stageSubmodules = false;
+    let proceed;
+    if (changes.every(({ preserveName }) => !!preserveName)) {
+      const stage = translate(lang, "op.stageContinue");
+      const continueLabel = translate(lang, "submodule.checkoutContinue");
+      const choice = await message(warning, {
+        ...options,
+        buttons: { yes: stage, no: continueLabel, cancel: translate(lang, "common.cancel") },
+      });
+      stageSubmodules = choice === stage;
+      proceed = stageSubmodules || choice === continueLabel;
+    } else {
+      proceed = await ask(warning, options);
+    }
+    if (!proceed || !isCurrent()) return false;
+    changes = await run(changes, stageSubmodules);
+  }
+  return !changes?.length;
+}
+
+async function confirmAutostash(
+  path: string, run: (confirmed?: api.AutostashSubmodule[]) => Promise<api.AutostashSubmodule[]>,
+) {
+  const selection = repoSelection;
+  const isCurrent = () => selection === repoSelection && useRepos.getState().selected?.path === path;
+  let changes = await run();
+  while (changes?.length && isCurrent()) {
+    const { lang } = useRepos.getState();
+    const paths = changes.map(({ path, current }) => `${path}: ${current.slice(0, 7)}`).join("\n");
+    const accepted = await ask(`${translate(lang, "submodule.autostashWarning")}\n\n${paths}`, {
+      title: translate(lang, "submodule.checkoutTitle"),
+      kind: "warning",
+    });
+    if (!accepted || !isCurrent()) return;
+    changes = await run(changes);
+  }
+}
 
 export const useRepos = create<ReposState>((set, get) => ({
   repos: [],
@@ -299,19 +513,61 @@ export const useRepos = create<ReposState>((set, get) => ({
   forge: null,
   pulls: [],
   issues: [],
-  forgeLoading: false,
+  forgeLists: emptyForgeLists,
   showForge: false,
   agents: [],
+  defaultAgent: "",
+  agentStatusOptions: {},
+  agentStatusPending: false,
+  agentStatusError: "",
+  loadAgentStatusOptions: async () => {
+    const { agentStatusOptions: saved, agentStatusPending } = get();
+    if (agentStatusPending || Object.keys(saved).length > 0) return;
+    set({ agentStatusPending: true, agentStatusError: "" });
+    try {
+      const entries = await Promise.all(agentStatusOptions.map(async ({ id }) =>
+        [id, (await api.getSetting(`agent.status.${id}`)) === "1"] as const,
+      ));
+      set({ agentStatusOptions: Object.fromEntries(entries) });
+    } catch (error) {
+      set({ agentStatusError: String(error) });
+    } finally {
+      set({ agentStatusPending: false });
+    }
+  },
+  saveAgentStatusOption: async (id, enabled) => {
+    if (get().agentStatusPending) return;
+    set({ agentStatusPending: true, agentStatusError: "" });
+    try {
+      await api.setSetting(`agent.status.${id}`, enabled ? "1" : "0");
+      set((state) => ({ agentStatusOptions: { ...state.agentStatusOptions, [id]: enabled } }));
+    } catch (error) {
+      set({ agentStatusError: String(error) });
+    } finally {
+      set({ agentStatusPending: false });
+    }
+  },
   sessions: [],
+  agentSessionView: { query: "", sort: "recent", filter: "all" },
+  setAgentSessionView: (change) => set((state) => ({
+    agentSessionView: { ...state.agentSessionView, ...change },
+  })),
   openSessionId: null,
   busy: null,
   loading: false,
   error: null,
+  watchFailure: null,
+  remoteFailure: null,
   info: null,
   showTerminal: false,
   reposDrawerOpen: true,
   cloneOpen: false,
   prOpen: false,
+  prTarget: null,
+  remoteMergePreview: null,
+  setRemoteMergePreview: (request) => set({ remoteMergePreview: request }),
+  pullDiff: null,
+  pullGraphSelection: null,
   blameView: null,
   historyView: null,
   profilesOpen: false,
@@ -320,6 +576,7 @@ export const useRepos = create<ReposState>((set, get) => ({
   paletteOpen: false,
   shortcutsOpen: false,
   settingsOpen: false,
+  settingsSection: undefined,
   keymap: {},
   lang: "en",
   appearance: DEFAULT_APPEARANCE,
@@ -332,10 +589,10 @@ export const useRepos = create<ReposState>((set, get) => ({
   setInfo: (msg) => set({ info: msg }),
   dismissInfo: () => set({ info: null }),
 
-  cloneRepo: async (url, dir) => {
+  cloneRepo: async (url, dir, provider) => {
     set({ busy: "Cloning…", error: null });
     try {
-      const repo = await api.cloneRepo(url, dir);
+      const repo = await api.cloneRepo(url, dir, provider);
       set({ cloneOpen: false });
       await get().loadRepos();
       await get().select(repo);
@@ -359,14 +616,31 @@ export const useRepos = create<ReposState>((set, get) => ({
 
   setProfilesOpen: (open) => set({ profilesOpen: open }),
 
-  loadProfiles: async () => {
-    try {
-      set({ profiles: (await api.profilesList()) ?? [] });
-      const raw = await api.getSetting(PROFILE_MAP_SETTING);
-      if (raw) set({ profileByRepo: JSON.parse(raw) });
-    } catch (e) {
-      set({ error: String(e) });
-    }
+  loadProfiles: () => {
+    const loading = Promise.resolve().then(async () => {
+      try {
+        const profiles = (await api.profilesList()) ?? [];
+        try {
+          const raw = await api.getSetting(PROFILE_MAP_SETTING);
+          const saved: unknown = raw ? JSON.parse(raw) : {};
+          if (!saved || typeof saved !== "object" || Array.isArray(saved)) {
+            throw new Error("Saved repository profile assignments are invalid");
+          }
+          const ids = new Set(profiles.map(({ id }) => id));
+          const profileByRepo = Object.fromEntries(Object.entries(saved)
+            .filter((entry): entry is [string, number] => typeof entry[1] === "number" && ids.has(entry[1])));
+          if (profileLoad === loading) set({ profiles, profileByRepo });
+        } catch (e) {
+          if (profileLoad === loading) set({ profiles, profileByRepo: {}, error: String(e) });
+        }
+      } catch (e) {
+        if (profileLoad === loading) set({ error: String(e) });
+      }
+    }).finally(() => {
+      if (profileLoad === loading) profileLoad = null;
+    });
+    profileLoad = loading;
+    return loading;
   },
 
   saveProfile: async (p) => {
@@ -414,23 +688,48 @@ export const useRepos = create<ReposState>((set, get) => ({
     set({ busy: null });
   },
 
-  undo: async () => {
-    const sel = get().selected;
-    if (!sel) return;
-    set({ busy: "Undoing…", error: null });
+  dropHead: async (sha) => {
+    const { selected, busy, lang } = get();
+    if (!selected || busy) return;
+    if (!await ask(translate(lang, "headDrop.confirm"), {
+      title: translate(lang, "headDrop.title"), kind: "warning",
+    }) || get().selected !== selected || get().busy) return;
+
+    set({ busy: translate(lang, "headDrop.title"), error: null });
     try {
-      set({ info: await api.undo(sel.path) });
+      const info = await performHeadDrop(selected.path, "drop", sha);
+      if (info) set({ info });
     } catch (e) {
       set({ error: String(e) });
+    } finally {
+      if (get().selected === selected) {
+        await Promise.all([get().refreshStatus(), get().loadGraph(), get().loadBranches(), get().loadStashes()]);
+      }
+      set({ busy: null });
     }
-    await Promise.all([get().refreshStatus(), get().loadGraph(), get().loadBranches()]);
-    set({ busy: null });
+  },
+
+  undo: async (direction = "undo") => {
+    const sel = get().selected;
+    if (!sel || get().busy) return;
+    set({ busy: direction === "undo" ? "Undoing…" : "Redoing…", error: null });
+    try {
+      const info = await performHeadDrop(sel.path, direction);
+      if (info) set({ info });
+    } catch (e) {
+      set({ error: String(e) });
+    } finally {
+      if (get().selected === sel) {
+        await Promise.all([get().refreshStatus(), get().loadGraph(), get().loadBranches(), get().loadGitflow(), get().loadStashes()]);
+      }
+      set({ busy: null });
+    }
   },
 
   setPalette: (open) => set({ paletteOpen: open }),
   setShortcuts: (open) => set({ shortcutsOpen: open }),
-  setSettings: (open) => set({ settingsOpen: open }),
-  dismissError: () => set({ error: null }),
+  setSettings: (open, section) => set({ settingsOpen: open, settingsSection: open ? section : undefined }),
+  dismissError: () => set({ error: null, remoteFailure: null }),
 
   loadKeymap: async () => {
     try {
@@ -507,6 +806,7 @@ export const useRepos = create<ReposState>((set, get) => ({
   resetTheme: () => saveAppearance(get, set, { custom: {} }),
   setUiScale: (scale) => saveAppearance(get, set, { scale }),
   setIconTheme: (iconTheme) => saveAppearance(get, set, { iconTheme }),
+  setWorktreeTabs: (worktreeTabs) => saveAppearance(get, set, { worktreeTabs }),
 
   runShortcut: (id) => {
     const s = get();
@@ -543,25 +843,45 @@ export const useRepos = create<ReposState>((set, get) => ({
   },
 
   openRepo: async (path) => {
+    const request = ++openRepoRequest;
+    const selection = repoSelection;
+    const canOpen = () => request === openRepoRequest && selection === repoSelection;
     set({ loading: true, error: null });
     try {
-      const repo = await api.openRepo(path);
-      await get().loadRepos();
-      await get().select(repo);
+      let repo = await api.openRepo(path);
+      if (!canOpen()) return;
+      while ("trustPath" in repo) {
+        const lang = get().lang;
+        const confirmed = await ask(
+          `${translate(lang, "repo.trustMessage")}\n\n${repo.trustPath}`,
+          { title: translate(lang, "repo.trustTitle"), kind: "warning" },
+        );
+        if (!confirmed || !canOpen()) return;
+        repo = await api.openRepo(path, repo.trustPath);
+        if (!canOpen()) return;
+      }
+      await Promise.all([get().select(repo), get().loadRepos()]);
     } catch (e) {
-      set({ error: String(e) });
+      if (canOpen()) set({ error: String(e) });
     } finally {
-      set({ loading: false });
+      if (request === openRepoRequest) set({ loading: false });
     }
   },
 
   select: async (repo) => {
-    const prev = get().selected;
+    const { selected: prev, worktrees } = get();
+    const selection = ++repoSelection;
+    const retainedWorktrees = worktrees.some(({ path }) => path === repo.path) ? worktrees : [];
+    set({ selected: repo, ...EMPTY_REPO_STATE, worktrees: retainedWorktrees });
     if (prev && prev.path !== repo.path) {
       await api.unwatchRepo(prev.path).catch(() => {});
     }
-    set({ selected: repo, ...EMPTY_REPO_STATE });
-    await api.watchRepo(repo.path).catch(() => {});
+    if (repoSelection !== selection) return;
+    await api.watchRepo(repo.path).catch((failure: unknown) => {
+      if (repoSelection === selection) set({ error: String(failure), watchFailure: String(failure) });
+    });
+    if (repoSelection !== selection) return;
+    void get().loadForge();
     await Promise.all([
       get().refreshStatus(),
       get().loadGraph(),
@@ -572,28 +892,51 @@ export const useRepos = create<ReposState>((set, get) => ({
       get().loadRemotes(),
       get().loadSubmodules(),
       get().loadLfs(),
-      get().loadSigning(),
       get().loadGitflow(),
-      get().loadForge(),
     ]);
     // Re-apply this repo's remembered identity profile (silent, local config).
+    while (profileLoad) await profileLoad;
+    if (repoSelection !== selection) return;
     const pid = get().profileByRepo[repo.path];
     if (pid) {
       const prof = get().profiles.find((p) => p.id === pid);
       if (prof) await api.profileApply(repo.path, prof, false).catch(() => {});
+    }
+    if (repoSelection !== selection) return;
+    await get().loadSigning();
+  },
+
+  retryWatch: async () => {
+    const { selected, busy } = get();
+    if (!selected || busy) return;
+    set({ busy: translate(get().lang, "watch.restart") });
+    try {
+      await api.watchRepo(selected.path);
+      if (get().selected !== selected) return;
+      if (get().error === get().watchFailure) set({ error: null });
+      set({ watchFailure: null });
+      await Promise.all([get().refreshStatus(), get().loadGraph()]);
+    } catch (failure) {
+      if (get().selected === selected) set({ error: String(failure), watchFailure: String(failure) });
+    } finally {
+      set({ busy: null });
     }
   },
 
   refreshStatus: async () => {
     const sel = get().selected;
     if (!sel) return;
+    const request = ++statusRequest;
+    const selection = repoSelection;
+    const isCurrent = () => selection === repoSelection && request === statusRequest && get().selected === sel;
     try {
       // Don't clear `error` here: a failed mutation sets it and then calls this
       // refresh — clearing on success would hide the failure. Errors clear when
       // the next user action starts.
-      set({ status: await api.repoStatus(sel.path) });
+      const status = await api.repoStatus(sel.path);
+      if (isCurrent()) set({ status });
     } catch (e) {
-      set({ error: String(e) });
+      if (isCurrent()) set({ error: String(e) });
     }
   },
 
@@ -603,6 +946,10 @@ export const useRepos = create<ReposState>((set, get) => ({
     const sel = get().selected;
     if (!sel) return;
     const pinned = get().pinnedRefs;
+    const request = ++graphRequest;
+    const selection = repoSelection;
+    const isCurrent = () => selection === repoSelection && request === graphRequest && get().selected === sel;
+    set({ graphLoading: true });
     // Effective refs: explicit pins win; else in "compact" scope narrow to the
     // backend's default ref set (refreshed and frozen here so scroll pages line
     // up); else (scope "all") walk every branch. Empty compact set → `--all`.
@@ -617,13 +964,14 @@ export const useRepos = create<ReposState>((set, get) => ({
       } catch {
         def = [];
       }
+      if (!isCurrent()) return;
       set({ graphDefaultRefs: def });
       // Empty compact set (tiny repo) → fall back to `--all`, already compact.
       refs = def.length ? def : undefined;
     }
-    set({ graphLoading: true });
     try {
       const page = await api.graphLoad(sel.path, GRAPH_PAGE, refs);
+      if (!isCurrent()) return;
       // Keep the current selection if still present, else select the top node.
       const cur = get().selectedSha;
       const keep = cur && page.rows.some((r) => r.sha === cur) ? cur : page.rows[0]?.sha ?? null;
@@ -634,9 +982,9 @@ export const useRepos = create<ReposState>((set, get) => ({
         selectedSha: keep,
       });
     } catch (e) {
-      set({ error: String(e) });
+      if (isCurrent()) set({ error: String(e) });
     } finally {
-      set({ graphLoading: false });
+      if (isCurrent()) set({ graphLoading: false });
     }
   },
 
@@ -657,18 +1005,22 @@ export const useRepos = create<ReposState>((set, get) => ({
       const def = get().graphDefaultRefs;
       refs = def.length ? def : undefined;
     }
+    const request = ++graphRequest;
+    const selection = repoSelection;
+    const isCurrent = () => selection === repoSelection && request === graphRequest && get().selected === sel;
     set({ graphLoading: true });
     try {
       const page = await api.graphMore(sel.path, skip, GRAPH_PAGE, get().graphCursor, refs);
+      if (!isCurrent()) return;
       set((s) => ({
         graph: [...s.graph, ...page.rows],
         graphCursor: page.lanes,
         graphAtEnd: page.atEnd,
       }));
     } catch (e) {
-      set({ error: String(e) });
+      if (isCurrent()) set({ error: String(e) });
     } finally {
-      set({ graphLoading: false });
+      if (isCurrent()) set({ graphLoading: false });
     }
   },
 
@@ -698,13 +1050,18 @@ export const useRepos = create<ReposState>((set, get) => ({
     await get().loadGraph();
   },
 
-  selectNode: (sha) => set({ selectedSha: sha }),
+  selectNode: (sha) => set({ selectedSha: sha, pullGraphSelection: null }),
 
   stage: async (files) => {
     const sel = get().selected;
     if (!sel) return;
     try {
-      await api.stage(sel.path, files);
+      const renames = get().status?.unstaged ?? [];
+      const paths = files.flatMap((file) => {
+        const rename = renames.find((entry) => entry.path === file && entry.status === "R");
+        return rename?.oldPath ? [rename.oldPath, file] : [file];
+      });
+      await api.stage(sel.path, [...new Set(paths)]);
     } catch (e) {
       set({ error: String(e) });
     }
@@ -715,7 +1072,12 @@ export const useRepos = create<ReposState>((set, get) => ({
     const sel = get().selected;
     if (!sel) return;
     try {
-      await api.unstage(sel.path, files);
+      const renames = get().status?.staged ?? [];
+      const paths = files.flatMap((file) => {
+        const rename = renames.find((entry) => entry.path === file && entry.status === "R");
+        return rename?.oldPath ? [rename.oldPath, file] : [file];
+      });
+      await api.unstage(sel.path, [...new Set(paths)]);
     } catch (e) {
       set({ error: String(e) });
     }
@@ -777,8 +1139,10 @@ export const useRepos = create<ReposState>((set, get) => ({
   loadBranches: async () => {
     const sel = get().selected;
     if (!sel) return;
+    const selection = repoSelection;
     try {
       const bl = await api.branchList(sel.path);
+      if (selection !== repoSelection || get().selected !== sel) return;
       // Drop graph-filter pins for branches that no longer exist (the backend
       // also tolerates stale refs, but this keeps the pin indicators honest).
       const valid = new Set([...bl.local.map((b) => b.name), ...bl.remote]);
@@ -790,36 +1154,20 @@ export const useRepos = create<ReposState>((set, get) => ({
         ...(keptPins.length !== pinned.length ? { pinnedRefs: keptPins } : {}),
       });
     } catch (e) {
-      set({ error: String(e) });
+      if (selection === repoSelection && get().selected === sel) set({ error: String(e) });
     }
   },
 
-  loadRemotes: async () => {
-    const sel = get().selected;
-    if (!sel) return;
-    try {
-      set({ remotes: await api.remoteList(sel.path) });
-    } catch (e) {
-      set({ error: String(e) });
-    }
-  },
+  loadRemotes: () => loadSelectedRepo(async (path) => ({ remotes: await api.remoteList(path) })),
 
-  loadTags: async () => {
-    const sel = get().selected;
-    if (!sel) return;
-    try {
-      set({ tags: await api.tagList(sel.path) });
-    } catch (e) {
-      set({ error: String(e) });
-    }
-  },
+  loadTags: () => loadSelectedRepo(async (path) => ({ tags: await api.tagList(path) })),
 
-  deleteRemoteBranch: async (remote, branch) => {
+  deleteRemoteBranch: async (remote, branch, localOnly) => {
     const sel = get().selected;
     if (!sel) return;
     set({ busy: `Deleting ${remote}/${branch}…`, error: null });
     try {
-      await api.branchDeleteRemote(sel.path, remote, branch);
+      await api.branchDeleteRemote(sel.path, remote, branch, localOnly);
     } catch (e) {
       set({ error: String(e) });
     }
@@ -836,7 +1184,7 @@ export const useRepos = create<ReposState>((set, get) => ({
     } catch (e) {
       set({ error: String(e) });
     }
-    await Promise.all([get().loadRemotes(), get().refreshStatus()]);
+    await Promise.all([get().loadRemotes(), get().loadForge(), get().loadBranches(), get().refreshStatus()]);
     set({ busy: null });
   },
 
@@ -849,7 +1197,7 @@ export const useRepos = create<ReposState>((set, get) => ({
     } catch (e) {
       set({ error: String(e) });
     }
-    await get().loadRemotes();
+    await Promise.all([get().loadRemotes(), get().loadForge(), get().loadBranches()]);
     set({ busy: null });
   },
 
@@ -862,34 +1210,65 @@ export const useRepos = create<ReposState>((set, get) => ({
     } catch (e) {
       set({ error: String(e) });
     }
-    await Promise.all([get().loadRemotes(), get().refreshStatus()]);
+    await Promise.all([get().loadRemotes(), get().loadForge(), get().loadBranches(), get().refreshStatus()]);
     set({ busy: null });
   },
 
-  setRemoteUrl: async (name, url) => {
+  setRemoteUrl: async (name, url, expected, push) => {
     const sel = get().selected;
     if (!sel) return;
     set({ busy: `Updating ${name} URL…`, error: null });
     try {
-      await api.remoteSetUrl(sel.path, name, url);
+      await api.remoteSetUrl(sel.path, name, url, expected, push);
     } catch (e) {
       set({ error: String(e) });
     }
-    await get().loadRemotes();
+    await Promise.all([get().loadRemotes(), get().loadForge(), get().loadBranches()]);
     set({ busy: null });
   },
 
-  checkout: async (refname) => {
+  checkout: async (refname, remoteBranch) => {
     const sel = get().selected;
-    if (!sel) return;
+    if (!sel || get().busy) return;
+    const selection = repoSelection;
     set({ busy: `Checking out ${refname}…`, error: null });
     try {
-      await api.checkout(sel.path, refname);
+      await checkoutWithSubmoduleConfirmation(sel.path,
+        (confirmed, stageSubmodules) => api.checkout(sel.path, refname, confirmed, remoteBranch, stageSubmodules));
     } catch (e) {
-      set({ error: String(e) });
+      if (repoSelection === selection) set({ error: String(e) });
+    } finally {
+      try {
+        if (repoSelection === selection) {
+          await Promise.all([get().refreshStatus(), get().loadGraph(), get().loadBranches(), get().loadSubmodules()]);
+        }
+      } finally {
+        set({ busy: null });
+      }
     }
-    await Promise.all([get().refreshStatus(), get().loadGraph(), get().loadBranches()]);
-    set({ busy: null });
+  },
+
+  checkoutPull: async (path, repository, number, sha, branch) => {
+    if (get().selected?.path !== path || get().busy) return false;
+    const selection = repoSelection;
+    set({ busy: `Checking out PR #${number}…`, error: null });
+    try {
+      await api.githubFetchPullHead(path, repository, number, sha);
+      if (repoSelection !== selection) return false;
+      return await checkoutWithSubmoduleConfirmation(path,
+        (confirmed, stageSubmodules) => api.githubCheckoutPullHead(path, repository, number, sha, branch, confirmed, stageSubmodules));
+    } catch (e) {
+      if (repoSelection === selection) set({ error: String(e) });
+      return false;
+    } finally {
+      try {
+        if (repoSelection === selection) {
+          await Promise.all([get().refreshStatus(), get().loadGraph(), get().loadBranches(), get().loadSubmodules()]);
+        }
+      } finally {
+        set({ busy: null });
+      }
+    }
   },
 
   createBranch: async (name, checkout) => {
@@ -905,12 +1284,12 @@ export const useRepos = create<ReposState>((set, get) => ({
     set({ busy: null });
   },
 
-  merge: async (refname) => {
+  merge: async (refname, fastForward) => {
     const sel = get().selected;
     if (!sel) return;
     set({ busy: `Merging ${refname}…`, error: null });
     try {
-      await api.merge(sel.path, refname);
+      await confirmAutostash(sel.path, (confirmed) => api.merge(sel.path, refname, fastForward, confirmed));
     } catch (e) {
       set({ error: String(e) });
     }
@@ -955,15 +1334,20 @@ export const useRepos = create<ReposState>((set, get) => ({
 
   createBranchAt: async (name, at, checkout) => {
     const sel = get().selected;
-    if (!sel) return;
+    if (!sel || get().busy) return false;
     set({ busy: `Creating ${name}…`, error: null });
     try {
       await api.createBranchAt(sel.path, name, at, checkout);
+      if (get().selected === sel) {
+        await Promise.all([get().refreshStatus(), get().loadGraph(), get().loadBranches()]);
+      }
+      return get().selected === sel;
     } catch (e) {
-      set({ error: String(e) });
+      if (get().selected === sel) set({ error: String(e) });
+      return false;
+    } finally {
+      set({ busy: null });
     }
-    await Promise.all([get().refreshStatus(), get().loadGraph(), get().loadBranches()]);
-    set({ busy: null });
   },
 
   branchDelete: async (name, force) => {
@@ -1020,32 +1404,89 @@ export const useRepos = create<ReposState>((set, get) => ({
 
   loadAgents: async () => {
     try {
-      set({ agents: await api.detectAgents() });
+      const [agents, saved] = await Promise.all([
+        api.detectAgents(),
+        api.getSetting(DEFAULT_AGENT_SETTING).catch(() => undefined),
+      ]);
+      set({ agents, defaultAgent: saved ?? "" });
+    } catch (e) {
+      set({ error: String(e) });
+    }
+  },
+
+  setDefaultAgent: async (id) => {
+    try {
+      await api.setSetting(DEFAULT_AGENT_SETTING, id);
+      set({ defaultAgent: id });
     } catch (e) {
       set({ error: String(e) });
     }
   },
 
   loadSessions: async () => {
+    const request = ++sessionRequest;
+    const before = new Map(get().sessions.map((session) => [session.id, session]));
     try {
-      set({ sessions: await api.agentSessions() });
+      const sessions = await api.agentSessions();
+      if (request !== sessionRequest) return;
+      const current = new Map(get().sessions.map((session) => [session.id, session]));
+      set({ sessions: sessions.map((session) => {
+        const latest = current.get(session.id);
+        if (latest && (latest.status === "exited" ||
+          (session.status !== "exited" && latest !== before.get(session.id)))) {
+          return { ...session, status: latest.status };
+        }
+        return session;
+      }) });
     } catch (e) {
-      set({ error: String(e) });
+      if (request === sessionRequest) set({ error: String(e) });
     }
   },
 
-  newSession: async (agentId, branch) => {
+  newSession: async (agentId, branch, base, prompt) => {
     const sel = get().selected;
-    if (!sel) return;
+    if (!sel || get().busy) return false;
     set({ busy: `Starting ${agentId} on ${branch}…`, error: null });
     try {
-      const session = await api.newAgentSession(sel.path, agentId, branch);
-      set({ openSessionId: session.id });
-      await Promise.all([get().loadSessions(), get().loadWorktrees(), get().loadGraph()]);
+      const session = await api.newAgentSession(sel.path, agentId, branch, base, prompt);
+      set((state) => ({
+        sessions: state.sessions.some(({ id }) => id === session.id)
+          ? state.sessions : [...state.sessions, session],
+      }));
+      if (get().selected?.path === sel.path) {
+        set({ openSessionId: session.id });
+        await Promise.all([get().loadSessions(), get().loadWorktrees(), get().loadGraph(), get().loadBranches()]);
+        return true;
+      }
+      await get().loadSessions();
+      return false;
     } catch (e) {
       set({ error: String(e) });
+      return false;
+    } finally {
+      set({ busy: null });
     }
-    set({ busy: null });
+  },
+
+  startAgentInWorktree: async (path, agentId) => {
+    const { selected, busy } = get();
+    if (!selected || busy) return false;
+    set({ busy: `Starting ${agentId}…`, error: null });
+    try {
+      const session = await api.agentSessionInWorktree(selected.path, path, agentId);
+      set((state) => ({
+        sessions: state.sessions.some(({ id }) => id === session.id)
+          ? state.sessions : [...state.sessions, session],
+        openSessionId: state.selected === selected ? session.id : state.openSessionId,
+      }));
+      await get().loadSessions();
+      return true;
+    } catch (failure) {
+      set({ error: String(failure) });
+      return false;
+    } finally {
+      set({ busy: null });
+    }
   },
 
   killSession: async (id) => {
@@ -1054,8 +1495,13 @@ export const useRepos = create<ReposState>((set, get) => ({
     } catch (e) {
       set({ error: String(e) });
     }
-    const open = get().openSessionId === id ? null : get().openSessionId;
-    set({ openSessionId: open });
+    const state = get();
+    if (state.openSessionId === id) {
+      const killed = state.sessions.find((session) => session.id === id);
+      const group = state.sessions.filter((session) => session.worktreePath === killed?.worktreePath);
+      const index = group.findIndex((session) => session.id === id);
+      set({ openSessionId: (group[index + 1] ?? group[index - 1])?.id ?? null });
+    }
     await get().loadSessions();
   },
 
@@ -1063,25 +1509,29 @@ export const useRepos = create<ReposState>((set, get) => ({
 
   setSessionStatus: (id, status) =>
     set((s) => ({
-      sessions: s.sessions.map((x) => (x.id === id ? { ...x, status } : x)),
+      sessions: s.sessions.map((x) => (x.id === id && x.status !== "exited" ? { ...x, status } : x)),
     })),
 
   loadWorktrees: async () => {
     const sel = get().selected;
     if (!sel) return;
+    const request = ++worktreeRequest;
+    const selection = repoSelection;
+    const isCurrent = () => request === worktreeRequest && selection === repoSelection;
     try {
-      set({ worktrees: await api.worktreeList(sel.path) });
+      const worktrees = await api.worktreeList(sel.path);
+      if (isCurrent()) set({ worktrees });
     } catch (e) {
-      set({ error: String(e) });
+      if (isCurrent()) set({ error: String(e) });
     }
   },
 
-  addWorktree: async (name, create) => {
+  addWorktree: async (name, create, base) => {
     const sel = get().selected;
     if (!sel) return;
     set({ busy: `Creating worktree ${name}…`, error: null });
     try {
-      await api.worktreeAdd(sel.path, name, create);
+      await api.worktreeAdd(sel.path, name, create, base);
     } catch (e) {
       set({ error: String(e) });
     }
@@ -1103,15 +1553,7 @@ export const useRepos = create<ReposState>((set, get) => ({
     set({ busy: null });
   },
 
-  loadSubmodules: async () => {
-    const sel = get().selected;
-    if (!sel) return;
-    try {
-      set({ submodules: await api.submoduleList(sel.path) });
-    } catch (e) {
-      set({ error: String(e) });
-    }
-  },
+  loadSubmodules: () => loadSelectedRepo(async (path) => ({ submodules: await api.submoduleList(path) })),
 
   updateSubmodule: async (sub, init) => {
     const sel = get().selected;
@@ -1139,15 +1581,7 @@ export const useRepos = create<ReposState>((set, get) => ({
     set({ busy: null });
   },
 
-  loadLfs: async () => {
-    const sel = get().selected;
-    if (!sel) return;
-    try {
-      set({ lfs: await api.lfsStatus(sel.path) });
-    } catch (e) {
-      set({ error: String(e) });
-    }
-  },
+  loadLfs: () => loadSelectedRepo(async (path) => ({ lfs: await api.lfsStatus(path) })),
 
   lfsPull: async () => {
     const sel = get().selected;
@@ -1189,15 +1623,7 @@ export const useRepos = create<ReposState>((set, get) => ({
     set({ busy: null });
   },
 
-  loadSigning: async () => {
-    const sel = get().selected;
-    if (!sel) return;
-    try {
-      set({ signing: await api.signingConfig(sel.path) });
-    } catch (e) {
-      set({ error: String(e) });
-    }
-  },
+  loadSigning: () => loadSelectedRepo(async (path) => ({ signing: await api.signingConfig(path) })),
 
   saveSigning: async (sign, format, key) => {
     const sel = get().selected;
@@ -1212,15 +1638,7 @@ export const useRepos = create<ReposState>((set, get) => ({
     set({ busy: null });
   },
 
-  loadGitflow: async () => {
-    const sel = get().selected;
-    if (!sel) return;
-    try {
-      set({ gitflow: await api.gitflowStatus(sel.path) });
-    } catch (e) {
-      set({ error: String(e) });
-    }
-  },
+  loadGitflow: () => loadSelectedRepo(async (path) => ({ gitflow: await api.gitflowStatus(path) })),
 
   gitflowInit: async () => {
     const sel = get().selected;
@@ -1249,16 +1667,28 @@ export const useRepos = create<ReposState>((set, get) => ({
       get().loadGraph(),
       get().loadBranches(),
       get().loadGitflow(),
+      get().loadSubmodules(),
     ]);
     set({ busy: null });
   },
 
-  gitflowFinish: async (kind, name) => {
+  gitflowSetUpdateSubmodules: async (enabled) => {
+    const sel = get().selected;
+    if (!sel) return;
+    try {
+      await api.gitflowSetUpdateSubmodules(sel.path, enabled);
+      if (get().selected?.path === sel.path) await get().loadGitflow();
+    } catch (error) {
+      set({ error: String(error) });
+    }
+  },
+
+  gitflowFinish: async (kind, name, rebase) => {
     const sel = get().selected;
     if (!sel) return;
     set({ busy: `Finishing ${kind}/${name}…`, error: null });
     try {
-      await api.gitflowFinish(sel.path, kind, name);
+      await api.gitflowFinish(sel.path, kind, name, rebase);
     } catch (e) {
       set({ error: String(e) });
     }
@@ -1267,112 +1697,159 @@ export const useRepos = create<ReposState>((set, get) => ({
       get().loadGraph(),
       get().loadBranches(),
       get().loadGitflow(),
+      get().loadSubmodules(),
     ]);
     set({ busy: null });
   },
 
-  toggleForge: (open) =>
-    set((s) => {
-      const next = open ?? !s.showForge;
-      // Lazy-load PRs/issues the first time the panel opens with a token.
-      if (next && s.forge?.hasToken && s.pulls.length === 0 && s.issues.length === 0) {
-        void get().loadPulls();
-        void get().loadIssues();
-      }
-      return { showForge: next };
-    }),
-
-  loadForge: async () => {
-    const sel = get().selected;
-    if (!sel) return;
-    try {
-      set({ forge: await api.forgeDetect(sel.path) });
-    } catch (e) {
-      set({ error: String(e) });
+  toggleForge: (open) => {
+    const state = get();
+    const showForge = open ?? !state.showForge;
+    set({ showForge });
+    if (showForge && state.forge?.hasToken) {
+      if (!state.forgeLists.pulls.loaded && !state.pulls.length) void state.loadPulls();
+      if (!state.forgeLists.issues.loaded && !state.issues.length) void state.loadIssues();
     }
   },
 
-  setForgeToken: async (token) => {
+  loadForge: async () => {
+    const { selected } = get();
+    if (!selected) return;
+    const selection = repoSelection;
+    const request = ++forgeDetectionRequest;
+    const isCurrent = () => selection === repoSelection && request === forgeDetectionRequest
+      && get().selected === selected;
+    try {
+      const forge = await api.forgeDetect(selected.path);
+      if (!isCurrent()) return;
+      const previous = get().forge;
+      if (previous && (previous.provider !== forge.provider || previous.host !== forge.host
+        || previous.owner !== forge.owner || previous.repo !== forge.repo
+        || previous.remoteName !== forge.remoteName || previous.hasToken !== forge.hasToken)) {
+        forgeRequests.clear();
+        set({
+          forge, pulls: [], issues: [], forgeLists: emptyForgeLists,
+          prOpen: false, prTarget: null, pullDiff: null, pullGraphSelection: null,
+        });
+      } else {
+        set({ forge });
+      }
+      const current = get();
+      if (current.showForge && forge.hasToken) {
+        if (!current.forgeLists.pulls.loaded) void current.loadPulls();
+        if (!current.forgeLists.issues.loaded) void current.loadIssues();
+      }
+    } catch (e) {
+      if (isCurrent()) set({ error: String(e) });
+    }
+  },
+
+  setForgeToken: async (token, enterpriseHost) => {
     const sel = get().selected;
-    const provider = get().forge?.provider;
-    if (!sel || !provider) return;
+    const forge = get().forge;
+    const provider = enterpriseHost ? "github" : forge?.provider;
+    const host = enterpriseHost ?? forge?.host;
+    if (!sel || !provider || !host) return false;
     set({ busy: "Saving token…", error: null });
     try {
-      await api.forgeSetToken(provider, token);
+      await api.forgeSetToken(sel.path, provider, host, token);
     } catch (e) {
-      set({ error: String(e) });
+      set({ error: String(e), busy: null });
+      return false;
+    }
+    if (get().selected?.path !== sel.path) {
+      set({ busy: null });
+      return true;
     }
     await get().loadForge();
     set({ busy: null });
     if (get().forge?.hasToken) {
       await Promise.all([get().loadPulls(), get().loadIssues()]);
     }
+    return true;
   },
 
   clearForgeToken: async () => {
-    const provider = get().forge?.provider;
-    if (!provider) return;
+    const path = get().selected?.path;
+    const host = get().forge?.host;
+    if (!path || !host) return;
+    const selection = repoSelection;
     set({ busy: "Removing token…", error: null });
     try {
-      await api.forgeClearToken(provider);
+      await api.forgeClearToken(path, host);
+      if (repoSelection === selection) {
+        forgeRequests.clear();
+        set({ pulls: [], issues: [], forgeLists: emptyForgeLists });
+        await get().loadForge();
+      }
     } catch (e) {
-      set({ error: String(e) });
+      if (repoSelection === selection) set({ error: String(e) });
+    } finally {
+      set({ busy: null });
     }
-    set({ pulls: [], issues: [] });
-    await get().loadForge();
-    set({ busy: null });
   },
 
-  loadPulls: async () => {
-    const sel = get().selected;
-    if (!sel) return;
-    set({ forgeLoading: true, error: null });
+  loadPulls: () => loadForgeList("pulls", async (path) => ({ pulls: await api.forgePulls(path) })),
+
+  loadIssues: () => loadForgeList("issues", async (path) => ({ issues: await api.forgeIssues(path) })),
+
+  setPrOpen: (open, target) => set({ prOpen: open, prTarget: open ? target ?? null : null }),
+  rebasePullStack: async (path, number, reveal = false) => {
+    const { selected, forge, pulls, busy, lang } = get();
+    if (selected?.path !== path || forge?.provider !== "github" || busy) return null;
+    const pull = pulls.find((item) => item.number === number);
+    const plan = pull && rebasePlan(pulls, `${forge.owner}/${forge.repo}`, pull);
+    if (!plan) return null;
+
+    set({ busy: translate(lang, "pr.rebaseStack"), error: null });
     try {
-      set({ pulls: await api.forgePulls(sel.path) });
-    } catch (e) {
-      set({ error: String(e) });
+      const finished = await api.rebaseStack(path, plan.base, plan.branches, plan.parents, plan.pulls, plan.remoteHeads);
+      if (finished && reveal && get().selected === selected) get().viewPullDiff(pull);
+      return finished;
+    } catch (failure) {
+      if (get().selected === selected) set({ error: String(failure) });
+      return null;
+    } finally {
+      try {
+        if (get().selected === selected) {
+          await Promise.all([get().refreshStatus(), get().loadBranches(), get().loadGraph()]);
+        }
+      } finally {
+        set({ busy: null });
+      }
     }
-    set({ forgeLoading: false });
   },
 
-  loadIssues: async () => {
-    const sel = get().selected;
-    if (!sel) return;
-    set({ forgeLoading: true, error: null });
-    try {
-      set({ issues: await api.forgeIssues(sel.path) });
-    } catch (e) {
-      set({ error: String(e) });
+  viewPullDiff: (pull) => {
+    const { selected, forge } = get();
+    if (pull && selected && forge?.provider === "github") {
+      set({ pullDiff: { path: selected.path, number: pull.number, title: pull.title }, pullGraphSelection: null });
+    } else {
+      set({ pullDiff: null });
     }
-    set({ forgeLoading: false });
   },
 
-  setPrOpen: (open) => set({ prOpen: open }),
-
-  createPull: async (title, body, source, target) => {
-    const sel = get().selected;
-    if (!sel) return;
-    set({ busy: "Creating pull request…", error: null });
+  createPull: async (title, body, source, target, expectedRepository) => {
+    const { selected, busy } = get();
+    if (!selected || busy) return;
+    const selection = repoSelection;
+    const isCurrent = () => selection === repoSelection && get().selected === selected;
+    const creating = "Creating pull request…";
+    set({ busy: creating, error: null });
     try {
-      const url = await api.forgeCreatePull(sel.path, title, body, source, target);
-      set({ prOpen: false, info: "Pull request created." });
+      const url = await api.forgeCreatePull(selected.path, title, body, source, target, expectedRepository);
+      if (!isCurrent()) return;
+      set({ prOpen: false, prTarget: null, info: "Pull request created." });
       if (url) await api.openExternal(url);
-      await get().loadPulls();
+      if (isCurrent()) await get().loadPulls();
     } catch (e) {
-      set({ error: String(e) });
+      if (isCurrent()) set({ error: String(e) });
+    } finally {
+      if (get().busy === creating) set({ busy: null });
     }
-    set({ busy: null });
   },
 
-  loadStashes: async () => {
-    const sel = get().selected;
-    if (!sel) return;
-    try {
-      set({ stashes: await api.stashList(sel.path) });
-    } catch (e) {
-      set({ error: String(e) });
-    }
-  },
+  loadStashes: () => loadSelectedRepo(async (path) => ({ stashes: await api.stashList(path) })),
 
   stashSave: async (message, untracked) => {
     const sel = get().selected;
@@ -1427,37 +1904,22 @@ export const useRepos = create<ReposState>((set, get) => ({
   },
 
   resolveConflict: async (file, ours) => {
-    const sel = get().selected;
-    if (!sel) return;
-    set({ busy: `Resolving ${file}…`, error: null });
-    try {
-      await api.resolveConflict(sel.path, file, ours);
-    } catch (e) {
-      set({ error: String(e) });
-    }
-    await Promise.all([get().refreshStatus(), get().loadGraph()]);
-    set({ busy: null });
+    await resolveFile(file, (path) => api.resolveConflict(path, file, ours));
   },
 
-  saveResolution: async (file, content) => {
-    const sel = get().selected;
-    if (!sel) return;
-    set({ busy: `Resolving ${file}…`, error: null });
-    try {
-      await api.writeResolution(sel.path, file, content);
-    } catch (e) {
-      set({ error: String(e) });
-    }
-    await Promise.all([get().refreshStatus(), get().loadGraph()]);
-    set({ busy: null });
+  markConflictResolved: async (file) => {
+    await resolveFile(file, (path) => api.markConflictResolved(path, file));
   },
 
-  openDifftool: async (file) => {
+  saveResolution: (file, content, expected) =>
+    resolveFile(file, (path) => api.writeResolution(path, file, content, expected)),
+
+  openDifftool: async (file, staged) => {
     const sel = get().selected;
     if (!sel) return;
     set({ error: null });
     try {
-      await api.launchDifftool(sel.path, file);
+      await api.launchDifftool(sel.path, file, staged);
     } catch (e) {
       set({ error: String(e) });
     }
@@ -1500,12 +1962,12 @@ export const useRepos = create<ReposState>((set, get) => ({
     set({ busy: null });
   },
 
-  cherryPick: async (sha) => {
+  cherryPick: async (sha, noCommit) => {
     const sel = get().selected;
     if (!sel) return;
     set({ busy: "Cherry-picking…", error: null });
     try {
-      await api.cherryPick(sel.path, sha);
+      await api.cherryPick(sel.path, sha, noCommit);
     } catch (e) {
       set({ error: String(e) });
     }
@@ -1513,12 +1975,12 @@ export const useRepos = create<ReposState>((set, get) => ({
     set({ busy: null });
   },
 
-  revert: async (sha) => {
+  revert: async (sha, noCommit) => {
     const sel = get().selected;
     if (!sel) return;
     set({ busy: "Reverting…", error: null });
     try {
-      await api.revert(sel.path, sha);
+      await api.revert(sel.path, sha, noCommit);
     } catch (e) {
       set({ error: String(e) });
     }
@@ -1539,13 +2001,13 @@ export const useRepos = create<ReposState>((set, get) => ({
     set({ busy: null });
   },
 
-  sequencerContinue: async () => {
+  sequencerContinue: async (stageSubmodules) => {
     const sel = get().selected;
     const kind = get().status?.sequencer;
     if (!sel || !kind) return;
     set({ busy: `Continuing ${kind}…`, error: null });
     try {
-      await api.sequencerContinue(sel.path, kind);
+      await api.sequencerContinue(sel.path, kind, stageSubmodules);
     } catch (e) {
       set({ error: String(e) });
     }
@@ -1572,7 +2034,7 @@ export const useRepos = create<ReposState>((set, get) => ({
     if (!sel) return;
     set({ busy: `Rebasing onto ${onto}…`, error: null });
     try {
-      await api.rebase(sel.path, onto);
+      await confirmAutostash(sel.path, (confirmed) => api.rebase(sel.path, onto, confirmed));
     } catch (e) {
       set({ error: String(e) });
     }
@@ -1589,7 +2051,7 @@ export const useRepos = create<ReposState>((set, get) => ({
     } catch (e) {
       set({ error: String(e) });
     }
-    await Promise.all([get().refreshStatus(), get().loadGraph(), get().loadBranches()]);
+    await Promise.all([get().refreshStatus(), get().loadGraph(), get().loadBranches(), get().loadGitflow(), get().loadSubmodules()]);
     set({ busy: null });
   },
 
@@ -1602,7 +2064,7 @@ export const useRepos = create<ReposState>((set, get) => ({
     } catch (e) {
       set({ error: String(e) });
     }
-    await Promise.all([get().refreshStatus(), get().loadGraph()]);
+    await Promise.all([get().refreshStatus(), get().loadGraph(), get().loadGitflow(), get().loadSubmodules()]);
     set({ busy: null });
   },
 
@@ -1619,27 +2081,65 @@ export const useRepos = create<ReposState>((set, get) => ({
     set({ busy: null });
   },
 
-  fetch: async () => {
+  applyPatch: async (message) => {
+    const { selected, busy, lang } = get();
+    if (!selected || busy) return;
+    let file: string | null;
+    try {
+      const picked = await open({ multiple: false, filters: [{ name: "Git patch", extensions: ["patch", "diff"] }] });
+      file = typeof picked === "string" ? picked : null;
+    } catch (failure) {
+      if (get().selected === selected) set({ error: String(failure) });
+      return;
+    }
+    if (!file || get().selected !== selected || get().busy) return;
+
+    set({ busy: translate(lang, "patch.apply"), error: null });
+    try {
+      await api.applyLocalPatch(selected.path, file, message);
+      if (get().selected === selected) {
+        set({ info: translate(lang, message ? "patch.committed" : "patch.applied") });
+      }
+    } catch (failure) {
+      if (get().selected === selected) set({ error: String(failure) });
+    } finally {
+      try {
+        if (get().selected === selected) {
+          await Promise.all([get().refreshStatus(), get().loadGraph(), get().loadLfs()]);
+        }
+      } finally {
+        set({ busy: null });
+      }
+    }
+  },
+
+  fetch: async (remote) => {
     const sel = get().selected;
     if (!sel) return;
-    set({ busy: "Fetching…", error: null });
+    set({ busy: "Fetching…", error: null, remoteFailure: null });
     try {
-      await api.fetch(sel.path);
+      await api.fetch(sel.path, remote);
     } catch (e) {
-      set({ error: String(e) });
+      if (get().selected === sel) {
+        const message = String(e);
+        set({ error: message, remoteFailure: { path: sel.path, message } });
+      }
     }
-    await Promise.all([get().refreshStatus(), get().loadGraph()]);
+    await Promise.all([get().refreshStatus(), get().loadGraph(), get().loadBranches()]);
     set({ busy: null });
   },
 
   pull: async () => {
     const sel = get().selected;
     if (!sel) return;
-    set({ busy: "Pulling…", error: null });
+    set({ busy: "Pulling…", error: null, remoteFailure: null });
     try {
-      await api.pull(sel.path);
+      await confirmAutostash(sel.path, (confirmed) => api.pull(sel.path, confirmed));
     } catch (e) {
-      set({ error: String(e) });
+      if (get().selected === sel) {
+        const message = String(e);
+        set({ error: message, remoteFailure: { path: sel.path, message } });
+      }
     }
     await Promise.all([get().refreshStatus(), get().loadGraph(), get().loadBranches()]);
     set({ busy: null });
@@ -1648,11 +2148,14 @@ export const useRepos = create<ReposState>((set, get) => ({
   push: async () => {
     const sel = get().selected;
     if (!sel) return;
-    set({ busy: "Pushing…", error: null });
+    set({ busy: "Pushing…", error: null, remoteFailure: null });
     try {
       await api.push(sel.path);
     } catch (e) {
-      set({ error: String(e) });
+      if (get().selected === sel) {
+        const message = String(e);
+        set({ error: message, remoteFailure: { path: sel.path, message, pushing: true } });
+      }
     }
     await Promise.all([get().refreshStatus(), get().loadGraph()]);
     set({ busy: null });
@@ -1661,16 +2164,21 @@ export const useRepos = create<ReposState>((set, get) => ({
   remove: async (id) => {
     await api.removeRepo(id);
     const sel = get().selected;
-    if (sel?.id === id) set({ selected: null, openSessionId: null, ...EMPTY_REPO_STATE });
+    if (sel?.id === id) {
+      ++repoSelection;
+      set({ selected: null, openSessionId: null, ...EMPTY_REPO_STATE });
+      await api.unwatchRepo(sel.path).catch(() => {});
+    }
     await get().loadRepos();
   },
 
   // Close the open repo and return to the empty state (keeps it in the list).
   closeRepo: async () => {
     const sel = get().selected;
-    if (!sel) return;
-    await api.unwatchRepo(sel.path).catch(() => {});
-    set({ selected: null, openSessionId: null, ...EMPTY_REPO_STATE });
+    ++repoSelection;
+    ++openRepoRequest;
+    set({ selected: null, loading: false, openSessionId: null, ...EMPTY_REPO_STATE });
+    if (sel) await api.unwatchRepo(sel.path).catch(() => {});
   },
 
   toggleFavorite: async (repo) => {

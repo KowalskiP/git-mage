@@ -20,7 +20,7 @@ export function BlameView() {
     setLines(null);
     setErr("");
     let alive = true;
-    blame(repoPath, target.file, target.rev)
+    blame(repoPath, target.file, target.rev, target.oldPath)
       .then((l) => alive && setLines(l))
       .catch((e) => alive && setErr(String(e)));
     return () => {
@@ -35,7 +35,7 @@ export function BlameView() {
     <div className="modal-backdrop" onClick={close}>
       <div className="blame" onClick={(e) => e.stopPropagation()}>
         <div className="blame__head">
-          <span className="blame__title">Blame · {target.file}</span>
+          <span className="blame__title">Blame · {target.oldPath ? `${target.oldPath} → ${target.file}` : target.file}</span>
           <button className="diff-close" onClick={close} title="Close">
             ✕
           </button>

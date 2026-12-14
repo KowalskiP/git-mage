@@ -2,10 +2,8 @@
 //!
 //! M1: commit data is sourced from `git log` (robust, fast). The lane-assignment
 //! algorithm — the real engineering value — is git-engine-agnostic and lives here.
-//! A later step swaps the data source to `gix` revwalk without touching the layout.
 
-use std::process::Command;
-use crate::git::cmd::HideConsole;
+use crate::git::cmd::repo_git_command;
 
 use crate::error::{AppError, AppResult};
 use crate::model::{GraphEdge, GraphPage, GraphRow};
@@ -15,6 +13,27 @@ const RS: char = '\u{1e}'; // record separator between commits
 
 /// Sentinel sha for the synthetic working-directory (WIP) node.
 pub const WIP_SHA: &str = "0000000000000000000000000000000000000000";
+
+/// Return commits reachable from the refs (or detached HEAD) used by the graph.
+pub fn graph_reachable(path: &str, commits: Vec<String>) -> AppResult<Vec<String>> {
+    let mut reachable = Vec::new();
+    for sha in commits {
+        if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        let refs = repo_git_command(path)
+            .args(["for-each-ref", "--count=1", "--format=%(refname)", "--contains", &sha])
+            .output()?;
+        if refs.status.success()
+            && (!refs.stdout.is_empty()
+                || repo_git_command(path).args(["merge-base", "--is-ancestor", &sha, "HEAD"])
+                    .output()?.status.success())
+        {
+            reachable.push(sha);
+        }
+    }
+    Ok(reachable)
+}
 
 struct Commit {
     sha: String,
@@ -59,9 +78,8 @@ fn graph_page(
 ) -> AppResult<GraphPage> {
     // `git log --topo-order` keeps each branch's commits contiguous so lanes open
     // and close quickly instead of running down as a "wall" of parallel lines
-    // when a repo has many branches (issue #2). Topo order needs the CLI (gix's
-    // rev-walk only offers breadth-first / commit-time), and one collector keeps
-    // page ordering consistent for the resumable lane cursor.
+    // when a repo has many branches (issue #2). One collector keeps page
+    // ordering consistent for the resumable lane cursor.
     let mut commits = collect_commits_cli(path, skip, limit, refs.as_deref())?;
     // Fewer commits than the cap → the history is exhausted after this page.
     let at_end = commits.len() < limit;
@@ -78,80 +96,6 @@ fn graph_page(
     Ok(GraphPage { rows, lanes, at_end })
 }
 
-#[cfg(any())] // retired: gix rev-walk can't produce `--topo-order` (see graph_page)
-fn collect_commits_gix(path: &str, skip: usize, limit: usize) -> AppResult<Vec<Commit>> {
-    use std::collections::HashMap;
-
-    let repo = gix::open(path).map_err(|e| AppError::Git(format!("gix open: {e}")))?;
-
-    // Decorations (ref names per commit) and the set of tips to walk from.
-    let mut decorations: HashMap<gix::ObjectId, Vec<String>> = HashMap::new();
-    let mut tips: Vec<gix::ObjectId> = Vec::new();
-    let platform = repo
-        .references()
-        .map_err(|e| AppError::Git(format!("gix refs: {e}")))?;
-    for r in platform
-        .all()
-        .map_err(|e| AppError::Git(format!("gix refs: {e}")))?
-    {
-        let mut r = r.map_err(|e| AppError::Git(format!("gix ref: {e}")))?;
-        let name = r.name().shorten().to_string();
-        if let Ok(id) = r.peel_to_id() {
-            let oid = id.detach();
-            decorations.entry(oid).or_default().push(name);
-            tips.push(oid);
-        }
-    }
-    if let Ok(head) = repo.head() {
-        if let Some(id) = head.id() {
-            decorations.entry(id.detach()).or_default().insert(0, "HEAD".to_string());
-        }
-    }
-
-    let walk = repo
-        .rev_walk(tips)
-        .sorting(gix::revision::walk::Sorting::ByCommitTime(
-            gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
-        ))
-        .all()
-        .map_err(|e| AppError::Git(format!("gix revwalk: {e}")))?;
-
-    let mut commits = Vec::new();
-    let mut skipped = 0usize;
-    for info in walk {
-        if commits.len() >= limit {
-            break;
-        }
-        let info = info.map_err(|e| AppError::Git(format!("gix walk: {e}")))?;
-        if skipped < skip {
-            skipped += 1;
-            continue;
-        }
-        let oid = info.id;
-        let commit = repo
-            .find_commit(oid)
-            .map_err(|e| AppError::Git(format!("gix commit: {e}")))?;
-        let parents: Vec<String> = commit.parent_ids().map(|p| p.detach().to_string()).collect();
-        let author = commit
-            .author()
-            .map_err(|e| AppError::Git(format!("gix author: {e}")))?;
-        let time = author.time().map(|t| t.seconds).unwrap_or(0);
-        let summary = commit
-            .message()
-            .map(|m| m.summary().to_string())
-            .unwrap_or_default();
-        commits.push(Commit {
-            sha: oid.to_string(),
-            parents,
-            author: author.name.to_string(),
-            time,
-            refs: decorations.get(&oid).cloned().unwrap_or_default(),
-            summary,
-        });
-    }
-    Ok(commits)
-}
-
 /// Commit data via `git log --topo-order`. `refs` (branch/tag names) narrows the
 /// walk to a chosen set of branches; `None`/empty walks everything (`--all`).
 fn collect_commits_cli(
@@ -164,8 +108,8 @@ fn collect_commits_cli(
     let skip_arg = format!("--skip={skip}");
     let max_arg = format!("--max-count={limit}");
     let fmt_arg = format!("--format={fmt}");
-    let mut cmd = Command::new("git");
-    cmd.hide_console().current_dir(path).args([
+    let mut cmd = repo_git_command(path);
+    cmd.args([
         "-c",
         "log.showSignature=false",
         "log",
@@ -210,8 +154,7 @@ fn collect_commits_cli(
 
 /// Run git in `path` and return trimmed stdout (None on failure/empty).
 fn git_stdout(path: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").hide_console()
-        .current_dir(path)
+    let out = repo_git_command(path)
         .args(args)
         .output()
         .ok()?;
@@ -288,16 +231,14 @@ pub fn default_graph_refs(path: &str) -> AppResult<Vec<String>> {
 
 /// A WIP commit (parent = HEAD) when the working tree has changes, else None.
 fn working_dir_node(path: &str) -> Option<Commit> {
-    let status = Command::new("git").hide_console()
-        .current_dir(path)
+    let status = repo_git_command(path)
         .args(["status", "--porcelain"])
         .output()
         .ok()?;
     if !status.status.success() || status.stdout.is_empty() {
         return None;
     }
-    let head = Command::new("git").hide_console()
-        .current_dir(path)
+    let head = repo_git_command(path)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()
         .ok()?;
@@ -474,6 +415,29 @@ fn layout(commits: Vec<Commit>) -> Vec<GraphRow> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reachability_checks_refs_and_detached_head_without_accepting_missing_objects() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_str().unwrap();
+        let git = |args: &[&str]| {
+            let output = super::repo_git_command(path).args(args).output().unwrap();
+            assert!(output.status.success(), "git {args:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["commit", "--allow-empty", "-m", "Base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["switch", "--detach"]);
+        git(&["commit", "--allow-empty", "-m", "Detached"]);
+        let detached = git(&["rev-parse", "HEAD"]);
+        let commits = vec![base.clone(), detached.clone(), "0".repeat(base.len()), "--all".into()];
+        assert_eq!(super::graph_reachable(path, commits.clone()).unwrap(), [base.clone(), detached]);
+        git(&["switch", "main"]);
+        assert_eq!(super::graph_reachable(path, commits).unwrap(), [base]);
+    }
+
     use super::*;
 
     fn c(sha: &str, parents: &[&str]) -> Commit {
@@ -499,14 +463,13 @@ mod tests {
 
     #[test]
     fn graph_respects_the_limit() {
-        use std::process::Command;
-        let dir = std::env::temp_dir().join(format!("gitmage-graphlimit-{}", std::process::id()));
+                let dir = std::env::temp_dir().join(format!("gitmage-graphlimit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.to_str().unwrap();
         let git = |args: &[&str]| {
             assert!(
-                Command::new("git").hide_console().current_dir(&dir).args(args).output().unwrap().status.success(),
+                repo_git_command(&dir).args(args).output().unwrap().status.success(),
                 "git {args:?}"
             );
         };
@@ -527,14 +490,13 @@ mod tests {
 
     #[test]
     fn ref_filter_narrows_the_graph_to_chosen_branches() {
-        use std::process::Command;
-        let dir = std::env::temp_dir().join(format!("gitmage-graphfilter-{}", std::process::id()));
+                let dir = std::env::temp_dir().join(format!("gitmage-graphfilter-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.to_str().unwrap();
         let git = |args: &[&str]| {
             assert!(
-                Command::new("git").hide_console().current_dir(&dir).args(args).output().unwrap().status.success(),
+                repo_git_command(&dir).args(args).output().unwrap().status.success(),
                 "git {args:?}"
             );
         };
@@ -572,14 +534,13 @@ mod tests {
 
     #[test]
     fn default_refs_pick_active_branches_and_exclude_head() {
-        use std::process::Command;
         let dir = std::env::temp_dir().join(format!("gitmage-defrefs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.to_str().unwrap();
         let git = |args: &[&str]| {
             assert!(
-                Command::new("git").hide_console().current_dir(&dir).args(args).output().unwrap().status.success(),
+                repo_git_command(&dir).args(args).output().unwrap().status.success(),
                 "git {args:?}"
             );
         };
@@ -610,14 +571,13 @@ mod tests {
     fn paging_reassembles_the_full_graph() {
         // Appending pages (resuming the lane cursor) must produce byte-for-byte
         // the same rows as one full load — the core append-only invariant.
-        use std::process::Command;
-        let dir = std::env::temp_dir().join(format!("gitmage-graphpage-{}", std::process::id()));
+                let dir = std::env::temp_dir().join(format!("gitmage-graphpage-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.to_str().unwrap();
         let git = |args: &[&str]| {
             assert!(
-                Command::new("git").hide_console().current_dir(&dir).args(args).output().unwrap().status.success(),
+                repo_git_command(&dir).args(args).output().unwrap().status.success(),
                 "git {args:?}"
             );
         };

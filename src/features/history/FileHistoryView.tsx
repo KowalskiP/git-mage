@@ -21,7 +21,7 @@ export function FileHistoryView() {
     setLog(null);
     setErr("");
     let alive = true;
-    fileHistory(repoPath, target.file, target.rev, 200)
+    fileHistory(repoPath, target.rev ? target.file : target.oldPath ?? target.file, target.rev, 200)
       .then((l) => alive && setLog(l))
       .catch((e) => alive && setErr(String(e)));
     return () => {
@@ -37,7 +37,7 @@ export function FileHistoryView() {
       <div className="fhist" onClick={(e) => e.stopPropagation()}>
         <div className="fhist__head">
           <span className="fhist__title">
-            {t("diff.history")} · {target.file}
+            {t("diff.history")} · {target.oldPath ? `${target.oldPath} → ${target.file}` : target.file}
           </span>
           <button className="diff-close" onClick={close} title="Close">
             ✕
@@ -68,9 +68,10 @@ export function FileHistoryView() {
                 </button>
                 <button
                   className="link-btn"
+                  disabled={c.deleted}
                   onClick={() => {
                     setHistoryView(null);
-                    setBlameView({ file: target.file, rev: c.sha });
+                    setBlameView({ file: c.file, rev: c.sha });
                   }}
                 >
                   Blame

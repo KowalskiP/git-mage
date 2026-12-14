@@ -2,16 +2,14 @@
 //! controls GPG/SSH commit signing. The actual signing happens inside
 //! `git commit`, which honours `commit.gpgsign`/`gpg.format`/`user.signingkey`.
 
-use std::process::Command;
-use crate::git::cmd::HideConsole;
+use crate::git::cmd::repo_git_command;
 
 use crate::error::{AppError, AppResult};
 use crate::model::SigningConfig;
 
 /// Read a single git config value (local → global fallback), trimmed.
 fn config_get(path: &str, key: &str) -> Option<String> {
-    let out = Command::new("git").hide_console()
-        .current_dir(path)
+    let out = repo_git_command(path)
         .args(["config", "--get", key])
         .output()
         .ok()?;
@@ -27,8 +25,7 @@ fn config_get(path: &str, key: &str) -> Option<String> {
 }
 
 fn config_set(path: &str, key: &str, value: &str) -> AppResult<()> {
-    let out = Command::new("git").hide_console()
-        .current_dir(path)
+    let out = repo_git_command(path)
         .args(["config", key, value])
         .output()
         .map_err(|e| AppError::Git(format!("git: {e}")))?;
@@ -59,8 +56,7 @@ pub fn set_signing(path: &str, sign: bool, format: &str, key: &str) -> AppResult
     }
     // Allow clearing the key by passing an empty string.
     if key.is_empty() {
-        let _ = Command::new("git").hide_console()
-            .current_dir(path)
+        let _ = repo_git_command(path)
             .args(["config", "--unset", "user.signingkey"])
             .output();
     } else {
@@ -73,11 +69,10 @@ pub fn set_signing(path: &str, sign: bool, format: &str, key: &str) -> AppResult
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::process::Command;
 
     fn g(dir: &Path, args: &[&str]) {
         assert!(
-            Command::new("git").hide_console().current_dir(dir).args(args).output().unwrap().status.success(),
+            repo_git_command(dir).args(args).output().unwrap().status.success(),
             "git {args:?}"
         );
     }

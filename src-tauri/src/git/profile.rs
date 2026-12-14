@@ -3,8 +3,7 @@
 //! repo-local config so different repos can use different identities.
 
 use std::path::PathBuf;
-use std::process::Command;
-use crate::git::cmd::HideConsole;
+use crate::git::cmd::repo_git_command;
 
 use crate::error::{AppError, AppResult};
 use crate::model::Profile;
@@ -16,8 +15,7 @@ fn set(cwd: &PathBuf, global: bool, key: &str, value: &str) -> AppResult<()> {
     }
     args.push(key);
     args.push(value);
-    let out = Command::new("git").hide_console()
-        .current_dir(cwd)
+    let out = repo_git_command(cwd)
         .args(&args)
         .output()
         .map_err(|e| AppError::Git(format!("git: {e}")))?;
@@ -30,8 +28,7 @@ fn set(cwd: &PathBuf, global: bool, key: &str, value: &str) -> AppResult<()> {
 }
 
 fn get(path: &str, key: &str) -> String {
-    Command::new("git").hide_console()
-        .current_dir(path)
+    repo_git_command(path)
         .args(["config", "--get", key])
         .output()
         .ok()
@@ -87,7 +84,7 @@ mod tests {
 
     fn g(dir: &Path, args: &[&str]) {
         assert!(
-            Command::new("git").hide_console().current_dir(dir).args(args).output().unwrap().status.success(),
+            repo_git_command(dir).args(args).output().unwrap().status.success(),
             "git {args:?}"
         );
     }

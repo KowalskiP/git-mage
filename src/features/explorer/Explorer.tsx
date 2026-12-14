@@ -1,3 +1,8 @@
+import { gitKrakenReviewUrl } from "../forge/gitKrakenReview";
+import { branchStackPull } from "../forge/pullStack";
+import { WorktreeIndicators } from "../WorktreeIndicators";
+import { matchesWorktree, worktreeFolder } from "../../lib/worktrees";
+import { bitbucketSshMigration, splitRemoteBranch } from "../../lib/remotes";
 import {
   Fragment,
   useEffect,
@@ -9,10 +14,14 @@ import {
 } from "react";
 import { useRepos } from "../../store/repos";
 import { getSetting, setSetting, openExternal } from "../../ipc/commands";
+import { remoteMergeItems } from "../remoteMergeItems";
 import { ContextMenu, type MenuItem } from "../ContextMenu";
 import { PromptModal } from "../PromptModal";
 import { Icon, type IconName } from "../Icon";
 import { AgentsPanel } from "../agents/AgentsPanel";
+import { AgentBaseSelect } from "../agents/AgentBaseSelect";
+import { StartAgentInWorktree } from "../agents/StartAgentInWorktree";
+import { ExplorerIssues } from "./ExplorerIssues";
 import { useT } from "../../i18n/useT";
 import { buildTree, type TreeNode } from "./tree";
 import type { LocalBranch } from "../../types/git";
@@ -79,8 +88,11 @@ export function Explorer() {
   const gitflow = useRepos((s) => s.gitflow);
   const forge = useRepos((s) => s.forge);
   const pulls = useRepos((s) => s.pulls);
-  const forgeLoading = useRepos((s) => s.forgeLoading);
+  const issueCount = useRepos((s) => s.issues.length);
+  const loadIssues = useRepos((s) => s.loadIssues);
+  const pullList = useRepos((s) => s.forgeLists.pulls);
   const sessions = useRepos((s) => s.sessions);
+  const canStartAgent = useRepos((s) => s.agents.some((agent) => agent.available));
   const reposDrawerOpen = useRepos((s) => s.reposDrawerOpen);
   const toggleReposDrawer = useRepos((s) => s.toggleReposDrawer);
   const closeRepo = useRepos((s) => s.closeRepo);
@@ -105,6 +117,7 @@ export function Explorer() {
   const stashPop = useRepos((s) => s.stashPop);
   const stashDrop = useRepos((s) => s.stashDrop);
   const addWorktree = useRepos((s) => s.addWorktree);
+  const openRepo = useRepos((s) => s.openRepo);
   const removeWorktree = useRepos((s) => s.removeWorktree);
   const updateSubmodule = useRepos((s) => s.updateSubmodule);
   const syncSubmodules = useRepos((s) => s.syncSubmodules);
@@ -113,11 +126,17 @@ export function Explorer() {
   const lfsLock = useRepos((s) => s.lfsLock);
   const gitflowInit = useRepos((s) => s.gitflowInit);
   const gitflowStart = useRepos((s) => s.gitflowStart);
+  const gitflowSetUpdateSubmodules = useRepos((s) => s.gitflowSetUpdateSubmodules);
   const gitflowFinish = useRepos((s) => s.gitflowFinish);
   const toggleForge = useRepos((s) => s.toggleForge);
   const loadPulls = useRepos((s) => s.loadPulls);
+  const viewPullDiff = useRepos((s) => s.viewPullDiff);
   const setPrOpen = useRepos((s) => s.setPrOpen);
 
+  const [worktreeQuery, setWorktreeQuery] = useState("");
+  const [branchQuery, setBranchQuery] = useState("");
+  const [worktreeSource, setWorktreeSource] = useState<{ path: string; ref: string }>();
+  const [agentWorktree, setAgentWorktree] = useState<{ repo: string; path: string }>();
   const [layout, setLayout] = useState<Layout>({});
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
@@ -136,7 +155,7 @@ export function Explorer() {
 
   // Lazily load PRs once a token is connected (the section is only shown then).
   useEffect(() => {
-    if (forge?.hasToken && pulls.length === 0 && !forgeLoading) void loadPulls();
+    if (forge?.hasToken && !pullList.loaded && pulls.length === 0) void loadPulls();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [forge?.hasToken]);
 
@@ -170,7 +189,8 @@ export function Explorer() {
     window.addEventListener("mouseup", onUp);
   };
 
-  const folderOpen = (key: string) => !collapsed.has(key);
+  const filter = branchQuery.trim().toLowerCase();
+  const folderOpen = (key: string) => !!filter || !collapsed.has(key);
   const toggleFolder = (key: string) =>
     setCollapsed((prev) => {
       const next = new Set(prev);
@@ -182,35 +202,40 @@ export function Explorer() {
   const closeMenu = () => setMenu(null);
 
   // ---- branch trees -------------------------------------------------------
+  const visibleLocal = useMemo(
+    () => branchTree.local.filter(({ name }) => name.toLowerCase().includes(filter)),
+    [branchTree.local, filter],
+  );
   const localTree = useMemo(
     () =>
       buildTree<LocalBranch>(
-        branchTree.local.map((b) => ({ segments: b.name.split("/"), data: b })),
+        visibleLocal.map((b) => ({ segments: b.name.split("/"), data: b })),
       ),
-    [branchTree.local],
+    [visibleLocal],
   );
 
   const remoteGroups = useMemo(() => {
     const map = new Map<string, TreeNode<string>[]>();
     const raw = new Map<string, { segments: string[]; data: string }[]>();
+    const names = remotes.map(({ name }) => name);
     for (const full of branchTree.remote) {
-      const slash = full.indexOf("/");
-      if (slash < 0) continue;
-      const name = full.slice(0, slash);
-      const sub = full.slice(slash + 1);
+      const tracking = splitRemoteBranch(full, names);
+      if (!tracking) continue;
+      const { remote: name, branch: sub } = tracking;
+      if (!full.toLowerCase().includes(filter) && !`${name}:${sub}`.toLowerCase().includes(filter)) continue;
       if (!raw.has(name)) raw.set(name, []);
       raw.get(name)!.push({ segments: sub.split("/"), data: full });
     }
     for (const [name, items] of raw) map.set(name, buildTree(items));
     return map;
-  }, [branchTree.remote]);
+  }, [branchTree.remote, remotes, filter]);
 
   const remoteNames = useMemo(() => {
     const set = new Set<string>();
-    for (const r of remotes) set.add(r.name);
+    for (const r of remotes) if (r.name.toLowerCase().includes(filter)) set.add(r.name);
     for (const k of remoteGroups.keys()) set.add(k);
     return [...set].sort();
-  }, [remotes, remoteGroups]);
+  }, [remotes, remoteGroups, filter]);
 
   // ---- context menus ------------------------------------------------------
   function localMenu(e: ReactMouseEvent, name: string, b: LocalBranch) {
@@ -218,6 +243,13 @@ export function Explorer() {
     e.stopPropagation();
     const items: MenuItem[] = [];
     if (!b.current) items.push({ label: `Checkout ${name}`, onClick: () => checkout(name) });
+    const state = useRepos.getState();
+    const path = state.selected?.path;
+    const pull = state.forge?.provider === "github"
+      ? branchStackPull(state.pulls, `${state.forge.owner}/${state.forge.repo}`, name) : null;
+    if (path && pull) {
+      items.push({ label: t("pr.rebaseBranchStack"), onClick: () => void state.rebasePullStack(path, pull.number, true) });
+    }
     if (!b.current && current) {
       items.push({ label: `Merge into ${current}`, onClick: () => merge(name) });
       items.push({ label: `Rebase ${current} onto ${name}`, onClick: () => rebase(name) });
@@ -246,27 +278,36 @@ export function Explorer() {
     e.preventDefault();
     e.stopPropagation();
     const items: MenuItem[] = [
-      { label: `Checkout ${short}`, onClick: () => checkout(short) },
+      { label: `Checkout ${short}`, onClick: () => checkout(short, full) },
     ];
     if (current) {
-      items.push({ label: `Merge into ${current}`, onClick: () => merge(full) });
-      items.push({ label: `Rebase ${current} onto ${full}`, onClick: () => rebase(full) });
+      items.push({ label: `Rebase ${current} onto ${full}`, onClick: () => rebase(`refs/remotes/${full}`) });
     }
     items.push({ label: t("graph.solo"), onClick: () => soloBranch(full) });
     items.push({
       label: pinnedRefs.includes(full) ? t("graph.unpin") : t("graph.pin"),
       onClick: () => togglePin(full),
     });
-    const slash = full.indexOf("/");
-    if (slash > 0) {
-      const remote = full.slice(0, slash);
+    const tracking = splitRemoteBranch(full, remotes.map(({ name }) => name));
+    if (tracking) {
+      const { remote, branch } = tracking;
+      const configured = remotes.some(({ name }) => name === remote);
       items.push({
-        label: `Delete ${short} on ${remote}`,
+        label: configured ? `Delete ${branch} on ${remote}` : `Delete local reference ${full}`,
         danger: true,
-        onClick: () => deleteRemoteBranch(remote, short),
+        onClick: () => deleteRemoteBranch(remote, branch, !configured),
       });
     }
-    setMenu({ x: e.clientX, y: e.clientY, items });
+    const opened = { x: e.clientX, y: e.clientY, items };
+    setMenu(opened);
+    const path = useRepos.getState().selected?.path;
+    if (path && current) {
+      void remoteMergeItems(path, full, current).then((mergeItems) => {
+        if (useRepos.getState().selected?.path !== path) return;
+        setMenu((previous) => previous === opened
+          ? { ...opened, items: [items[0], ...mergeItems, ...items.slice(1)] } : previous);
+      }).catch(() => {});
+    }
   }
 
   function tagMenu(e: ReactMouseEvent, tag: string) {
@@ -296,10 +337,20 @@ export function Explorer() {
     e.preventDefault();
     e.stopPropagation();
     const r = remotes.find((x) => x.name === name);
+    const update = r && bitbucketSshMigration(r.url);
     setMenu({
       x: e.clientX,
       y: e.clientY,
       items: [
+        ...(update ? [{
+          label: t("remote.migrateBitbucket"),
+          onClick: () => setPrompt({
+            title: t("remote.migrateBitbucket"),
+            initial: update,
+            submitLabel: "Save",
+            onSubmit: (url) => setRemoteUrl(name, url),
+          }),
+        }] : []),
         {
           label: "Set URL…",
           onClick: () =>
@@ -410,7 +461,7 @@ export function Explorer() {
       className={"exp-branch" + (pinnedRefs.includes(full) ? " exp-branch--pinned" : "")}
       style={{ paddingLeft: 10 + depth * 13 }}
       title={full}
-      onDoubleClick={() => checkout(node.path)}
+      onDoubleClick={() => checkout(node.path, full)}
       onContextMenu={(e) => remoteBranchMenu(e, full, node.path)}
     >
       <span className="exp-branch__dot" />
@@ -427,10 +478,11 @@ export function Explorer() {
     opts: { count?: number; actions?: ReactNode } = {},
   ) => {
     const c = conf(id);
+    const open = c.open || !!filter && (id === "local" || id === "remote");
     return (
       <div className="exp-sec">
         <div className="exp-sec__head" onClick={() => toggleSec(id)}>
-          <span className="exp-caret">{c.open ? "▾" : "▸"}</span>
+          <span className="exp-caret">{open ? "▾" : "▸"}</span>
           {SECTION_ICON[id] && (
             <span className="exp-sec__icon">
               <Icon name={SECTION_ICON[id]} size={13} />
@@ -447,7 +499,7 @@ export function Explorer() {
             </span>
           )}
         </div>
-        {c.open && (
+        {open && (
           <div className="exp-sec__wrap">
             <div className="exp-sec__body" style={{ height: c.h }}>
               {body}
@@ -497,17 +549,22 @@ export function Explorer() {
         </button>
       </div>
 
+      <div className="exp-search">
+        <input type="search" className="new-branch__input" value={branchQuery}
+          aria-label={t("exp.searchBranches")} placeholder={t("exp.searchBranches")}
+          onChange={(event) => setBranchQuery(event.target.value)} />
+      </div>
       <div className="exp-sections">
         {sec(
           "local",
           "LOCAL",
-          branchTree.local.length === 0 ? (
-            <div className="exp-empty">{t("exp.noBranches")}</div>
+          visibleLocal.length === 0 ? (
+            <div className="exp-empty">{t(filter ? "sidebar.noMatch" : "exp.noBranches")}</div>
           ) : (
             <div className="exp-tree">{renderTree(localTree, 0, "local", localLeaf)}</div>
           ),
           {
-            count: branchTree.local.length,
+            count: visibleLocal.length,
             actions: plus("New branch", () =>
               setPrompt({
                 title: "New branch",
@@ -523,7 +580,7 @@ export function Explorer() {
           "remote",
           "REMOTE",
           remoteNames.length === 0 ? (
-            <div className="exp-empty">{t("exp.noRemotes")}</div>
+            <div className="exp-empty">{t(filter ? "sidebar.noMatch" : "exp.noRemotes")}</div>
           ) : (
             <div className="exp-tree">
               {remoteNames.map((rn) => {
@@ -578,10 +635,10 @@ export function Explorer() {
           sec(
             "pulls",
             "PULL REQUESTS",
-            forgeLoading && pulls.length === 0 ? (
+            pullList.loading && pulls.length === 0 ? (
               <div className="exp-empty">Loading…</div>
             ) : pulls.length === 0 ? (
-              <div className="exp-empty">{t("exp.noPulls")}</div>
+              <div className="exp-empty">{pullList.error ?? t("exp.noPulls")}</div>
             ) : (
               <div className="exp-tree">
                 {pulls.map((p) => (
@@ -590,6 +647,16 @@ export function Explorer() {
                     className="exp-pr"
                     title={`${p.source} → ${p.target} · ${p.author}`}
                     onClick={() => openExternal(p.url)}
+                    onContextMenu={(event) => {
+                      const reviewUrl = gitKrakenReviewUrl(p.url);
+                      const items: MenuItem[] = [];
+                      if (forge.provider === "github") items.push({ label: t("pr.viewDiff"), onClick: () => viewPullDiff(p) });
+                      if (reviewUrl) items.push({ label: t("pr.reviewOnGitKraken"), onClick: () => openExternal(reviewUrl) });
+                      if (!items.length) return;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setMenu({ x: event.clientX, y: event.clientY, items });
+                    }}
                   >
                     <span className={"forge-state forge-state--" + (p.draft ? "draft" : p.state)}>
                       {p.draft ? "draft" : p.state}
@@ -602,6 +669,13 @@ export function Explorer() {
             ),
             { count: pulls.length, actions: plus("New pull request", () => setPrOpen(true)) },
           )}
+
+        {forge?.hasToken && sec(
+          "issues", t("forge.issues"),
+          <ExplorerIssues key={selected.path} path={selected.path} />,
+          { count: issueCount, actions: <button type="button" className="link-btn"
+            onClick={() => void loadIssues()}>{t("common.refresh")}</button> },
+        )}
 
         {sec(
           "stashes",
@@ -633,46 +707,69 @@ export function Explorer() {
           "worktrees",
           "WORKTREES",
           <>
-            {worktrees.map((w) => (
-              <div key={w.path} className="exp-row" title={w.path}>
-                <span className="exp-row__main">
-                  {w.branch ?? w.head.slice(0, 7)}
-                  {w.isMain && <span className="wt-tag">main</span>}
-                  {w.locked && <span className="wt-tag">🔒</span>}
-                </span>
-                {!w.isMain && (
-                  <span className="exp-row__actions">
-                    <button
-                      className="link-btn link-btn--danger"
-                      onClick={() => removeWorktree(w.path, true)}
-                      title="Remove worktree (keep branch)"
-                    >
-                      Remove
-                    </button>
-                    {w.branch && (
-                      <button
-                        className="link-btn link-btn--danger"
-                        onClick={() => removeWorktree(w.path, true, w.branch!)}
-                        title="Remove worktree and delete its branch"
-                      >
-                        +branch
+            {worktrees.length > 1 && (
+              <input className="exp-search" type="search" value={worktreeQuery}
+                aria-label={t("worktrees.search")} placeholder={t("worktrees.search")}
+                onChange={(event) => setWorktreeQuery(event.target.value)} />
+            )}
+            {worktrees.filter((w) => matchesWorktree(worktreeQuery, w.branch, w.path)).map((w) => {
+              const label = w.branch ?? w.head.slice(0, 7);
+              const folder = worktreeFolder(w.path);
+              return (
+                <div key={w.path}>
+                  <div className="exp-row" title={w.path} onContextMenu={canStartAgent ? (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setMenu({
+                      x: event.clientX, y: event.clientY,
+                      items: [{
+                        label: t("agents.startHere"),
+                        onClick: () => setAgentWorktree({ repo: selected.path, path: w.path }),
+                      }],
+                    });
+                  } : undefined}>
+                    <span className="exp-row__main">
+                      <button className="link-btn" aria-current={w.path === selected.path ? "page" : undefined}
+                        onClick={() => void openRepo(w.path)}>
+                        {label}
                       </button>
+                      {folder && folder !== label && <span className="wt-tag">{folder}</span>}
+                      {w.isMain && <span className="wt-tag">main</span>}
+                      {w.locked && <span className="wt-tag">🔒</span>}
+                      <WorktreeIndicators path={w.path} />
+                    </span>
+                    {!w.isMain && (
+                      <span className="exp-row__actions">
+                        <button
+                          className="link-btn link-btn--danger"
+                          onClick={() => removeWorktree(w.path, true)}
+                          title="Remove worktree (keep branch)"
+                        >
+                          Remove
+                        </button>
+                        {w.branch && (
+                          <button
+                            className="link-btn link-btn--danger"
+                            onClick={() => removeWorktree(w.path, true, w.branch!)}
+                            title="Remove worktree and delete its branch"
+                          >
+                            +branch
+                          </button>
+                        )}
+                      </span>
                     )}
-                  </span>
-                )}
-              </div>
-            ))}
+                  </div>
+                  {agentWorktree?.repo === selected.path && agentWorktree.path === w.path && (
+                    <StartAgentInWorktree fixedPath={w.path} onStarted={() => setAgentWorktree(undefined)}
+                      onCancel={() => setAgentWorktree(undefined)} />
+                  )}
+                </div>
+              );
+            })}
           </>,
           {
             count: worktrees.length,
-            actions: plus("New worktree", () =>
-              setPrompt({
-                title: "New worktree",
-                placeholder: "new branch → worktree",
-                submitLabel: "Create",
-                onSubmit: (n) => addWorktree(n, true),
-              }),
-            ),
+            actions: plus("New worktree", () => setWorktreeSource({ path: selected.path, ref: "HEAD" })),
           },
         )}
 
@@ -741,7 +838,18 @@ export function Explorer() {
                   </button>
                 </div>
               )}
+              {gitflow.currentKind === "feature" && !status?.rebaseInProgress && (
+                <button className="tbtn"
+                  onClick={() => void gitflowFinish("feature", gitflow.currentName, true)}>
+                  {t("gitflow.rebaseFinish")}
+                </button>
+              )}
               <FlowStart onStart={gitflowStart} />
+              <label>
+                <input type="checkbox" checked={gitflow.updateSubmodules ?? false}
+                  onChange={(event) => void gitflowSetUpdateSubmodules(event.target.checked)} />
+                {t("gitflow.updateSubmodules")}
+              </label>
             </div>
           ),
         )}
@@ -790,6 +898,26 @@ export function Explorer() {
       </div>
 
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={closeMenu} />}
+      {worktreeSource?.path === selected.path && (
+        <PromptModal
+          title="New worktree"
+          placeholder="New branch name"
+          submitLabel="Create"
+          onSubmit={(name) => {
+            const ref = worktreeSource.ref;
+            setWorktreeSource(undefined);
+            if (useRepos.getState().selected?.path === worktreeSource.path) {
+              void addWorktree(name, true, ref === "HEAD" ? undefined : ref);
+            }
+          }}
+          onCancel={() => setWorktreeSource(undefined)}
+        >
+          <label>Start from{" "}
+            <AgentBaseSelect label="Worktree start ref" value={worktreeSource.ref}
+              onChange={(ref) => setWorktreeSource({ path: worktreeSource.path, ref })} disabled={false} />
+          </label>
+        </PromptModal>
+      )}
       {prompt && (
         <PromptModal
           title={prompt.title}

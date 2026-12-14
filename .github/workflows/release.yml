@@ -25,16 +25,16 @@ jobs:
       matrix:
         include:
           - platform: macos-latest
-            args: "--target aarch64-apple-darwin"
-          - platform: macos-latest
-            args: "--target x86_64-apple-darwin"
+            args: "--target aarch64-apple-darwin --config src-tauri/tauri.git-bundle.json --config src-tauri/tauri.macos-deployment.json"
+          - platform: macos-15-intel
+            args: "--target x86_64-apple-darwin --config src-tauri/tauri.git-bundle.json --config src-tauri/tauri.macos-deployment.json"
           - platform: windows-latest
-            args: ""
+            args: "--config src-tauri/tauri.git-bundle.json"
           # ubuntu-22.04 (older glibc) → binaries run on a wider range of distros.
           # deb + AppImage cover Debian/Ubuntu and the universal case; AppImage is
           # the self-updatable one (deb/rpm are managed by the package manager).
           - platform: ubuntu-22.04
-            args: "--bundles deb,appimage"
+            args: "--bundles deb,appimage --config src-tauri/tauri.git-bundle.json"
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -53,10 +53,73 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev build-essential curl wget file \
-            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+            libxdo-dev libssl-dev libdbus-1-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
+            libcurl4-openssl-dev libexpat1-dev zlib1g-dev ca-certificates
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Build and verify bundled Git on macOS and Linux
+        if: runner.os != 'Windows'
+        run: bash .github/scripts/prepare-unix-git.sh
+
+      - name: Prepare the AppImage launcher
+        if: runner.os == 'Linux'
+        run: |
+          launcher="$RUNNER_TEMP/AppRun-x86_64"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64 \
+            --output "$launcher"
+          printf '%s  %s\n' f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f "$launcher" \
+            | sha256sum --check
+          # Tauri copies the cached launcher's mode into the AppImage.
+          install -D -m 755 "$launcher" "${XDG_CACHE_HOME:-$HOME/.cache}/tauri/AppRun-x86_64"
+
+      - name: Prepare and smoke test Portable Git for Windows
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'portable-git.exe'
+          $source = 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/PortableGit-2.56.1.2-64-bit.7z.exe'
+          Invoke-WebRequest $source -OutFile $archive
+          $expected = '61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $expected) {
+            throw 'Portable Git SHA256 mismatch'
+          }
+          $root = Join-Path $PWD 'src-tauri/git-tools'
+          7z x $archive "-o$root" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Portable Git extraction failed' }
+          $env:PATH = "$root/bin;$root/ucrt64/bin;$root/usr/bin;$env:SystemRoot/System32"
+          $env:GIT_CONFIG_NOSYSTEM = '1'
+          $fixture = Join-Path $env:RUNNER_TEMP 'Git bundle smoke test'
+          New-Item -ItemType Directory -Path $fixture | Out-Null
+          $env:GIT_CONFIG_GLOBAL = Join-Path $fixture 'gitconfig'
+          New-Item -ItemType File -Path $env:GIT_CONFIG_GLOBAL | Out-Null
+          Remove-Item Env:GIT_EXEC_PATH, Env:GIT_TEMPLATE_DIR -ErrorAction SilentlyContinue
+          function Invoke-BundledGit {
+            & "$root/bin/git.exe" @args
+            if ($LASTEXITCODE -ne 0) { throw "Bundled Git failed: $args" }
+          }
+          if ((Invoke-BundledGit --version) -ne 'git version 2.56.1.windows.2') {
+            throw 'Unexpected bundled Git version'
+          }
+          Invoke-BundledGit lfs version
+          & "$root/usr/bin/sh.exe" -c 'exit 0'
+          if ($LASTEXITCODE -ne 0) { throw 'Bundled shell is unavailable' }
+          Push-Location $fixture
+          try {
+            Invoke-BundledGit init -q
+            Invoke-BundledGit lfs install --local
+            Invoke-BundledGit lfs track '*.bin'
+            Set-Content -Path content.bin -Value 'bundled lfs'
+            Invoke-BundledGit add .gitattributes content.bin
+            $pointer = Invoke-BundledGit show :content.bin
+            if ($pointer[0] -ne 'version https://git-lfs.github.com/spec/v1') {
+              throw 'Bundled Git LFS did not stage a pointer'
+            }
+          } finally {
+            Pop-Location
+          }
 
       - uses: tauri-apps/tauri-action@v0
         env:
@@ -70,3 +133,11 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Verify Git and Git LFS inside the Linux packages
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/check-linux-packages.sh src-tauri/target/release/bundle
+
+      - name: Verify Portable Git inside the Windows installer
+        if: runner.os == 'Windows'
+        run: node .github/scripts/check-windows-package.mjs src-tauri/target/release/bundle/nsis src-tauri/git-tools

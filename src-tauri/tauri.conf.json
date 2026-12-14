@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "GitMage",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "identifier": "dev.gitmage.desktop",
   "build": {
     "frontendDist": "../dist",
@@ -38,7 +38,7 @@
     "category": "DeveloperTool",
     "copyright": "© GitMage contributors. GPL-3.0-or-later.",
     "shortDescription": "Fast, lightweight Git client with AI agent sessions.",
-    "longDescription": "Open-source Tauri + Rust + React Git client: visual commit graph, full git operations, interactive rebase, worktrees, embedded terminal, GitHub/GitLab/Bitbucket integration, and orchestration of external AI coding agents in isolated worktrees. No cloud, no telemetry.",
+    "longDescription": "Open-source Git client with a visual commit graph, interactive rebase, worktrees, embedded terminals, repository hosting integrations, and external AI coding agents. Cloud Patch and cloud AI integrations are optional. No telemetry.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
