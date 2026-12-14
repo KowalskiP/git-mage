@@ -107,9 +107,9 @@ jobs:
           $gitExecPath = & git --exec-path
           if ($LASTEXITCODE -ne 0) { throw 'Git executable path is unavailable' }
           $gitRoot = Resolve-Path (Join-Path $gitExecPath '../../..')
-          $env:GITMAGE_GIT_BASH_FIXTURE = Join-Path $gitRoot 'bin/bash.exe'
+          $env:GITMAGE_GIT_BASH_FIXTURE = Join-Path $gitRoot 'usr/bin/bash.exe'
           if (!(Test-Path -LiteralPath $env:GITMAGE_GIT_BASH_FIXTURE -PathType Leaf)) {
-            throw 'Git Bash executable is unavailable'
+            throw 'Git Bash MSYS executable is unavailable'
           }
           cargo test --locked --lib terminal::tests::windows_snapshot_reports_a_live_child_without_the_exe_suffix -- --exact
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

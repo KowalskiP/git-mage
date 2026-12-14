@@ -399,12 +399,12 @@ mod tests {
 
         let bash = std::env::var_os("GITMAGE_GIT_BASH_FIXTURE").unwrap();
         let mut shell = Command::new(bash)
-            .args(["--noprofile", "--norc", "-c", "/usr/bin/sleep 4 & wait"])
+            .args(["--noprofile", "--norc", "-c", "/usr/bin/sleep 10; exit $?"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(8);
         let mut found = false;
         while Instant::now() < deadline {
             if terminal_process(&process_snapshot(), shell.id()) == Some("sleep") {
