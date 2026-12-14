@@ -399,15 +399,19 @@ mod tests {
 
         let bash = std::env::var_os("GITMAGE_GIT_BASH_FIXTURE").unwrap();
         let mut shell = Command::new(bash)
-            .args(["--noprofile", "--norc", "-c", "/usr/bin/sleep 10; exit $?"])
+            .args(["--noprofile", "--norc", "-c", "/usr/bin/sleep 10 & wait"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(8);
+        let mut observed = std::collections::BTreeSet::new();
         let mut found = false;
         while Instant::now() < deadline {
-            if terminal_process(&process_snapshot(), shell.id()) == Some("sleep") {
+            let snapshot = process_snapshot();
+            let process = terminal_process(&snapshot, shell.id());
+            observed.insert(process.map(str::to_owned));
+            if process == Some("sleep") {
                 found = true;
                 break;
             }
@@ -417,6 +421,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(shell.wait().unwrap().success());
-        assert!(found, "Git Bash did not report its running sleep.exe process");
+        assert!(found, "Expected sleep.exe in Git Bash, observed {observed:?}");
     }
 }

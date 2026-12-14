@@ -104,13 +104,16 @@ jobs:
         working-directory: src-tauri
         shell: pwsh
         run: |
-          $gitExecPath = & git --exec-path
-          if ($LASTEXITCODE -ne 0) { throw 'Git executable path is unavailable' }
-          $gitRoot = Resolve-Path (Join-Path $gitExecPath '../../..')
-          $env:GITMAGE_GIT_BASH_FIXTURE = Join-Path $gitRoot 'usr/bin/bash.exe'
-          if (!(Test-Path -LiteralPath $env:GITMAGE_GIT_BASH_FIXTURE -PathType Leaf)) {
-            throw 'Git Bash MSYS executable is unavailable'
+          $archive = Join-Path $env:RUNNER_TEMP 'portable-git-terminal.exe'
+          Invoke-WebRequest 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/PortableGit-2.56.1.2-64-bit.7z.exe' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391') {
+            throw 'Portable Git SHA256 mismatch'
           }
+          $root = Join-Path $env:RUNNER_TEMP 'gitmage-terminal-git'
+          7z x $archive "-o$root" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Portable Git extraction failed' }
+          $env:GITMAGE_GIT_BASH_FIXTURE = Join-Path $root 'bin/bash.exe'
+          $env:PATH = "$root/bin;$root/ucrt64/bin;$root/usr/bin;$env:PATH"
           cargo test --locked --lib terminal::tests::windows_snapshot_reports_a_live_child_without_the_exe_suffix -- --exact
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --lib terminal::tests::windows_git_bash_reports_the_process_running_inside_the_shell -- --exact --ignored
