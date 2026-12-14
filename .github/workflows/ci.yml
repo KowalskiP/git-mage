@@ -121,8 +121,8 @@ jobs:
       - name: Build (Windows, release)
         working-directory: src-tauri
         env:
-          TAURI_CONFIG: '{"identifier":"dev.gitmage.ci-${{ github.run_id }}-${{ github.run_attempt }}"}'
-        run: cargo build --locked --release --features tauri/custom-protocol
+          TAURI_CONFIG: '{"identifier":"dev.gitmage.ci-${{ github.run_id }}-${{ github.run_attempt }}","app":{"windows":[{"title":"GitMage CI","devtools":true}]}}'
+        run: cargo build --locked --release --features tauri/custom-protocol,tauri/devtools
 
       - name: Open GitMage in WebView2
         timeout-minutes: 2

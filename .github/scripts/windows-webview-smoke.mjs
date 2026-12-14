@@ -28,6 +28,8 @@ let appError;
 app.on("error", (error) => { appError = error; });
 
 let connection;
+let targetSummary = [];
+let probeError;
 try {
   const deadline = Date.now() + 45_000;
   while (Date.now() < deadline) {
@@ -35,7 +37,18 @@ try {
     if (app.exitCode !== null) throw new Error(`GitMage exited with code ${app.exitCode}`);
     const targets = await fetch(`http://127.0.0.1:${port}/json/list`, {
       signal: AbortSignal.timeout(1_000),
-    }).then((response) => response.json()).catch(() => []);
+    }).then(async (response) => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const result = await response.json();
+      if (!Array.isArray(result)) throw new Error("Expected a list of WebView2 targets");
+      probeError = undefined;
+      return result;
+    }).catch((error) => {
+      probeError = `${error.message}${error.cause?.code ? ` (${error.cause.code})` : ""}`;
+      return [];
+    });
+    if (targets.length) targetSummary = targets.map(({ type, url }) => ({ type, url }));
+
     const page = targets.find((target) =>
       target.type === "page" && URL.canParse(target.url) &&
       new URL(target.url).hostname === "tauri.localhost" && target.webSocketDebuggerUrl);
@@ -45,7 +58,12 @@ try {
     }
     await delay(250);
   }
-  if (!connection) throw new Error("The GitMage window never appeared in WebView2");
+  if (!connection) {
+    throw new Error(
+      `The GitMage window never appeared in WebView2. Targets: ${JSON.stringify(targetSummary)}. ` +
+      `Last DevTools probe: ${probeError ?? "connected"}`,
+    );
+  }
 
   const result = await new Promise((resolve, reject) => {
     const watchdog = setTimeout(() => reject(new Error("WebView2 app startup timed out")), 15_000);
