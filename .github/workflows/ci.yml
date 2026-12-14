@@ -118,12 +118,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --lib terminal::tests::windows_git_bash_reports_the_process_running_inside_the_shell -- --exact --ignored
 
+      - name: Prepare the Windows-only WebView smoke probe
+        run: node .github/scripts/windows-webview-smoke.mjs --prepare
+
       - name: Build (Windows, release)
         working-directory: src-tauri
         env:
-          TAURI_CONFIG: '{"identifier":"dev.gitmage.ci-${{ github.run_id }}-${{ github.run_attempt }}","app":{"windows":[{"title":"GitMage CI","devtools":true}]}}'
-        run: cargo build --locked --release --features tauri/custom-protocol,tauri/devtools
+          TAURI_CONFIG: '{"identifier":"dev.gitmage.ci-${{ github.run_id }}-${{ github.run_attempt }}"}'
+        run: cargo build --locked --release --features tauri/custom-protocol
 
       - name: Open GitMage in WebView2
         timeout-minutes: 2
+        env:
+          GITMAGE_CI_IDENTIFIER: dev.gitmage.ci-${{ github.run_id }}-${{ github.run_attempt }}
         run: node .github/scripts/windows-webview-smoke.mjs src-tauri/target/release/gitmage.exe

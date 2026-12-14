@@ -1,116 +1,80 @@
 import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
-import { createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 
-const executable = resolve(process.argv[2]);
-const fixture = await mkdtemp(join(tmpdir(), "gitmage-webview-"));
-const portProbe = createServer().listen(0, "127.0.0.1");
-await once(portProbe, "listening");
-const { port } = portProbe.address();
-await new Promise((resolve, reject) => portProbe.close((error) =>
-  error ? reject(error) : resolve()));
+const setting = "ci.webview_smoke";
+const sentinel = "rendered-and-loaded";
+const [argument] = process.argv.slice(2);
 
-const app = spawn(executable, {
-  stdio: "inherit",
-  env: {
-    ...process.env,
-    WEBVIEW2_USER_DATA_FOLDER: join(fixture, "webview"),
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:
-      `--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`,
-  },
-});
-const appClosed = new Promise((resolve) => app.once("close", resolve));
-let appError;
-app.on("error", (error) => { appError = error; });
-
-let connection;
-let targetSummary = [];
-let probeError;
-try {
-  const deadline = Date.now() + 45_000;
-  while (Date.now() < deadline) {
-    if (appError) throw appError;
-    if (app.exitCode !== null) throw new Error(`GitMage exited with code ${app.exitCode}`);
-    const targets = await fetch(`http://127.0.0.1:${port}/json/list`, {
-      signal: AbortSignal.timeout(1_000),
-    }).then(async (response) => {
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const result = await response.json();
-      if (!Array.isArray(result)) throw new Error("Expected a list of WebView2 targets");
-      probeError = undefined;
-      return result;
-    }).catch((error) => {
-      probeError = `${error.message}${error.cause?.code ? ` (${error.cause.code})` : ""}`;
-      return [];
-    });
-    if (targets.length) targetSummary = targets.map(({ type, url }) => ({ type, url }));
-
-    const page = targets.find((target) =>
-      target.type === "page" && URL.canParse(target.url) &&
-      new URL(target.url).hostname === "tauri.localhost" && target.webSocketDebuggerUrl);
-    if (page) {
-      connection = new WebSocket(page.webSocketDebuggerUrl);
-      break;
-    }
-    await delay(250);
-  }
-  if (!connection) {
-    throw new Error(
-      `The GitMage window never appeared in WebView2. Targets: ${JSON.stringify(targetSummary)}. ` +
-      `Last DevTools probe: ${probeError ?? "connected"}`,
-    );
-  }
-
-  const result = await new Promise((resolve, reject) => {
-    const watchdog = setTimeout(() => reject(new Error("WebView2 app startup timed out")), 15_000);
-    function finish(callback, result) {
-      clearTimeout(watchdog);
-      callback(result);
-    }
-    connection.addEventListener("error", () =>
-      finish(reject, new Error("Unable to communicate with WebView2")), { once: true });
-    connection.addEventListener("message", (event) => {
-      const { id, error, result } = JSON.parse(event.data);
-      if (id !== 1) return;
-      if (error || result?.exceptionDetails) {
-        const detail = error?.message ?? result.exceptionDetails.exception?.description;
-        finish(reject, new Error(detail ?? "WebView2 script failed"));
-        return;
+if (argument === "--prepare") {
+  const script = `
+(async () => {
+  const invoke = (command, args) => window.__TAURI_INTERNALS__.invoke(command, args);
+  for (let attempt = 0; attempt < 400; attempt++) {
+    if (window.__TAURI_INTERNALS__ && document.querySelector(".app__workspace .empty__cta")) {
+      try {
+        const repositories = await invoke("list_repos");
+        if (!Array.isArray(repositories) || repositories.length !== 0) {
+          throw new Error("Expected an empty repository registry in the isolated profile");
+        }
+        await invoke("set_setting", { key: ${JSON.stringify(setting)}, value: ${JSON.stringify(sentinel)} });
+      } catch (error) {
+        await invoke("set_setting", { key: ${JSON.stringify(setting)}, value: "error: " + error });
       }
-      finish(resolve, result?.result?.value);
-    });
-    connection.addEventListener("open", () => {
-      connection.send(JSON.stringify({
-        id: 1,
-        method: "Runtime.evaluate",
-        params: {
-          awaitPromise: true,
-          returnByValue: true,
-          expression: `(async () => {
-            const deadline = Date.now() + 10000;
-            while (!document.querySelector(".app__workspace .empty__cta")) {
-              if (Date.now() >= deadline) throw new Error("The welcome screen did not render");
-              await new Promise(resolve => setTimeout(resolve, 100));
-            }
-            const repositories = await window.__TAURI_INTERNALS__.invoke("list_repos");
-            if (!Array.isArray(repositories) || repositories.length !== 0) {
-              throw new Error("Expected an empty repository registry in the isolated profile");
-            }
-            return "GitMage rendered in WebView2 and loaded its repository registry";
-          })()`,
-        },
-      }));
-    }, { once: true });
-  });
-  if (typeof result !== "string") throw new Error("WebView2 returned no result");
-  console.log(result);
-} finally {
-  connection?.close();
-  app.kill();
-  await appClosed;
-  await rm(fixture, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+})();
+`;
+  const html = await readFile("dist/index.html", "utf8");
+  if (!html.includes("</body>")) throw new Error("Missing body in built GitMage page");
+  await writeFile("dist/index.html", html.replace("</body>", '<script src="./windows-ci-smoke.js" defer></script></body>'));
+  await writeFile("dist/windows-ci-smoke.js", script);
+} else {
+  const id = process.env.GITMAGE_CI_IDENTIFIER;
+  if (!id?.startsWith("dev.gitmage.ci-")) throw new Error("Missing isolated GitMage CI identifier");
+  const database = join(process.env.APPDATA, id, "gitmage.sqlite");
+  const app = spawn(resolve(argument), { stdio: "inherit" });
+  const appClosed = new Promise((resolve) => app.once("close", resolve));
+  let appError;
+  let databaseOpened = false;
+  app.on("error", (error) => { appError = error; });
+
+  function smokeResult() {
+    let db;
+    try {
+      db = new DatabaseSync(database, { readOnly: true });
+      databaseOpened = true;
+      return db.prepare("SELECT value FROM settings WHERE key = ?").get(setting)?.value;
+    } catch (error) {
+      if (error.code !== "ERR_SQLITE_ERROR") throw error;
+      return undefined;
+    } finally {
+      db?.close();
+    }
+  }
+
+  try {
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      if (appError) throw appError;
+      if (app.exitCode !== null) throw new Error(`GitMage exited with code ${app.exitCode}`);
+      const result = smokeResult();
+      if (result === sentinel) {
+        console.log("GitMage rendered in WebView2 and loaded its repository registry");
+        break;
+      }
+      if (result) throw new Error(result);
+      await delay(250);
+    }
+    if (smokeResult() !== sentinel) {
+      throw new Error(`WebView2 startup did not complete (profile database opened: ${databaseOpened})`);
+    }
+  } finally {
+    app.kill();
+    await appClosed;
+  }
 }
